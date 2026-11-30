@@ -1,4 +1,5 @@
 #include "serialize.h"
+#include "net_protocol.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,16 +45,24 @@ bool Brush_Deserialize(d_Brush* br, uint8_t* buf, size_t len) {
 
 size_t Action_Serialize(d_Action* act, uint8_t* buf, size_t cap) {
     size_t off = 0;
-    uint32_t strokeSz = (uint32_t)Stroke_Serialize(&act->Stroke, NULL, 0);
-    if (off + sizeof(uint8_t)*3 + sizeof(d_Brush) + sizeof(uint8_t) + strokeSz > cap) return 0;
+    size_t strokeSz = sizeof(d_PointF)*2 + sizeof(Vector2)*4;
+    size_t brushSz  = sizeof(d_PackedBrush) + sizeof(d_RealBrush);
+    size_t need = sizeof(uint8_t)      // ToolID
+                + brushSz
+                + sizeof(uint8_t)*2    // startseed, Noisemode
+                + strokeSz
+                + sizeof(uint8_t);     // layer
+    if (cap < need) return 0;
 
     buf[off++] = act->ToolID;
     uint32_t bsz = (uint32_t)Brush_Serialize(&act->Brush, buf + off, cap - off);
+    if (bsz == 0) return 0;
     off += bsz;
     buf[off++] = act->startseed;
     buf[off++] = act->Noisemode;
 
     uint32_t ssz = (uint32_t)Stroke_Serialize(&act->Stroke, buf + off, cap - off);
+    if (ssz == 0) return 0;
     off += ssz;
     buf[off++] = act->layer;
     return off;
@@ -267,11 +276,75 @@ bool LayerProps_Deserialize(sLayerProps* lp, uint8_t* buf, size_t len) {
     return true;
 }
 
+/* Size of the current SegmentData wire payload (excluding nothing). */
+size_t Segment_WireSize(void) {
+    return sizeof(uint8_t)                      // wire version
+         + sizeof(uint16_t)                     // sizeof(DabBrush) guard
+         + sizeof(Vector2)*4                    // pos1,pos2,ctrl0,ctrl3
+         + sizeof(DabBrush)*2                   // brushFrom, brush
+         + sizeof(uint16_t)                     // seed
+         + sizeof(uint8_t)*2                    // targetSlot.bucket/slot
+         + sizeof(uint8_t)*4                    // tool, seamless, pixelPerfect, isStrokeStart
+         + sizeof(uint8_t)*2                    // userTexBucket, userTexSlot
+         + sizeof(float)*3                      // smudgeSrcX/Y, ppBias
+         + sizeof(int32_t)                      // dabOffset
+         + sizeof(float);                       // initAngle
+}
+
+/* ── Protocol string helpers / auth / user state ────────────────────────── */
+
+size_t sAuth::Serialize(uint8_t* buf, size_t cap) const {
+    size_t off  = 0;
+    size_t ulen = strlen(uname);
+    size_t plen = strlen(upass);
+    if (cap < 2 + 2 + ulen + 2 + plen) return 0;
+    buf[off++] = aType;
+    buf[off++] = protoVer;
+    uint16_t un = (uint16_t)(ulen > 65535 ? 65535 : ulen);
+    buf[off++] = (uint8_t)(un >> 8);
+    buf[off++] = (uint8_t)(un);
+    memcpy(buf + off, uname, un); off += un;
+    uint16_t pn = (uint16_t)(plen > 65535 ? 65535 : plen);
+    buf[off++] = (uint8_t)(pn >> 8);
+    buf[off++] = (uint8_t)(pn);
+    memcpy(buf + off, upass, pn); off += pn;
+    return off;
+}
+
+bool sAuth::Deserialize(const uint8_t* buf, size_t len) {
+    size_t off = 0;
+    if (off + 2 > len) return false;
+    aType    = buf[off++];
+    protoVer = buf[off++];
+    size_t used = SZstring_unpack(buf + off, len - off, uname, sizeof(uname));
+    off += used;
+    SZstring_unpack(buf + off, len - off, upass, sizeof(upass));
+    return true;
+}
+
+size_t stUserState::Serialize(uint8_t* buf, size_t cap) const {
+    size_t off = 0;
+    if (cap < 1) return 0;
+    buf[off++] = Ustate;
+    size_t sz = SZstring(Uname, buf + off, cap - off);
+    return off + sz;
+}
+
+bool stUserState::Deserialize(const uint8_t* buf, size_t len) {
+    if (len < 1) return false;
+    Ustate = buf[0];
+    SZstring_unpack(buf + 1, len - 1, Uname, sizeof(Uname));
+    return true;
+}
+
+/* ── Segment codec ─────────────────────────────────────────────────────── */
 size_t Segment_Serialize(const SegmentData& seg, uint8_t* buf, size_t cap) {
-    size_t need = sizeof(Vector2)*4 + sizeof(DabBrush)*2 + sizeof(uint16_t)
-                + sizeof(TexSlotID) + sizeof(uint8_t)*2 + sizeof(float)*3;
+    size_t need = Segment_WireSize();
     if (cap < need) return 0;
     size_t off = 0;
+    buf[off++] = SEGMENT_WIRE_VER;
+    uint16_t brushSz = (uint16_t)sizeof(DabBrush);
+    memcpy(buf + off, &brushSz, sizeof(brushSz)); off += sizeof(brushSz);
     memcpy(buf + off, &seg.pos1, sizeof(Vector2)); off += sizeof(Vector2);
     memcpy(buf + off, &seg.pos2, sizeof(Vector2)); off += sizeof(Vector2);
     memcpy(buf + off, &seg.ctrl0, sizeof(Vector2)); off += sizeof(Vector2);
@@ -279,22 +352,32 @@ size_t Segment_Serialize(const SegmentData& seg, uint8_t* buf, size_t cap) {
     memcpy(buf + off, &seg.brushFrom, sizeof(DabBrush)); off += sizeof(DabBrush);
     memcpy(buf + off, &seg.brush, sizeof(DabBrush)); off += sizeof(DabBrush);
     memcpy(buf + off, &seg.seed, sizeof(uint16_t)); off += sizeof(uint16_t);
-    memcpy(buf + off, &seg.targetSlot, sizeof(TexSlotID)); off += sizeof(TexSlotID);
+    buf[off++] = seg.targetSlot.bucket;
+    buf[off++] = seg.targetSlot.slot;
     buf[off++] = seg.tool;
     buf[off++] = seg.seamless;
+    buf[off++] = seg.pixelPerfect;
+    buf[off++] = seg.isStrokeStart;
+    buf[off++] = seg.userTexBucket;
+    buf[off++] = seg.userTexSlot;
     memcpy(buf + off, &seg.smudgeSrcX, sizeof(float)); off += sizeof(float);
     memcpy(buf + off, &seg.smudgeSrcY, sizeof(float)); off += sizeof(float);
     memcpy(buf + off, &seg.ppBias, sizeof(float)); off += sizeof(float);
+    int32_t dabOff = (int32_t)seg.dabOffset;
+    memcpy(buf + off, &dabOff, sizeof(int32_t)); off += sizeof(int32_t);
+    memcpy(buf + off, &seg.initAngle, sizeof(float)); off += sizeof(float);
     return off;
 }
 
 bool Segment_Deserialize(SegmentData* seg, uint8_t* buf, size_t len) {
-    size_t baseNeed = sizeof(Vector2)*4 + sizeof(DabBrush)*2 + sizeof(uint16_t)
-                    + sizeof(TexSlotID) + sizeof(uint8_t)*2 + sizeof(float)*2;
-    size_t need = baseNeed + sizeof(float);
-    if (len < baseNeed) return false;
+    if (!seg || !buf) return false;
+    if (len < Segment_WireSize() || buf[0] != SEGMENT_WIRE_VER) return false;
     size_t off = 0;
     memset(seg, 0, sizeof(*seg));
+    off++; // wire version
+    uint16_t brushSz = 0;
+    memcpy(&brushSz, buf + off, sizeof(brushSz)); off += sizeof(brushSz);
+    if (brushSz != (uint16_t)sizeof(DabBrush)) return false;
     memcpy(&seg->pos1, buf + off, sizeof(Vector2)); off += sizeof(Vector2);
     memcpy(&seg->pos2, buf + off, sizeof(Vector2)); off += sizeof(Vector2);
     memcpy(&seg->ctrl0, buf + off, sizeof(Vector2)); off += sizeof(Vector2);
@@ -302,17 +385,20 @@ bool Segment_Deserialize(SegmentData* seg, uint8_t* buf, size_t len) {
     memcpy(&seg->brushFrom, buf + off, sizeof(DabBrush)); off += sizeof(DabBrush);
     memcpy(&seg->brush, buf + off, sizeof(DabBrush)); off += sizeof(DabBrush);
     memcpy(&seg->seed, buf + off, sizeof(uint16_t)); off += sizeof(uint16_t);
-    memcpy(&seg->targetSlot, buf + off, sizeof(TexSlotID)); off += sizeof(TexSlotID);
-    seg->tool = buf[off++];
-    seg->seamless = buf[off++];
-    seg->pixelPerfect = 0;          // old protocol didn't have this
-    seg->dabOffset = 0;
+    seg->targetSlot.bucket = buf[off++];
+    seg->targetSlot.slot   = buf[off++];
+    seg->tool         = buf[off++];
+    seg->seamless     = buf[off++];
+    seg->pixelPerfect = buf[off++];
+    seg->isStrokeStart= buf[off++];
+    seg->userTexBucket = buf[off++];
+    seg->userTexSlot   = buf[off++];
     memcpy(&seg->smudgeSrcX, buf + off, sizeof(float)); off += sizeof(float);
     memcpy(&seg->smudgeSrcY, buf + off, sizeof(float)); off += sizeof(float);
-    if (len >= need) {
-        memcpy(&seg->ppBias, buf + off, sizeof(float)); off += sizeof(float);
-    } else {
-        seg->ppBias = -1.0f;
-    }
+    memcpy(&seg->ppBias, buf + off, sizeof(float)); off += sizeof(float);
+    int32_t dabOff = 0;
+    memcpy(&dabOff, buf + off, sizeof(int32_t)); off += sizeof(int32_t);
+    seg->dabOffset = (int)dabOff;
+    memcpy(&seg->initAngle, buf + off, sizeof(float)); off += sizeof(float);
     return true;
 }

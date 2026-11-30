@@ -32,6 +32,13 @@ int uiPanelWidth = 250;
 bool panelResizing = false;
 bool g_panelsVisible = true;
 
+static bool g_offscreenMode  = false;
+static bool g_sessionEnabled = true;
+
+void App_SetOffscreen(bool on)        { g_offscreenMode = on; }
+bool App_IsOffscreen(void)            { return g_offscreenMode; }
+void App_SetSessionEnabled(bool on)   { g_sessionEnabled = on; }
+
 Viewport viewport;
 
 ModuleStack g_moduleStack;
@@ -566,15 +573,24 @@ void App_FileExportPNG(void) {
     DisplayInfoText(path);
 }
 
+bool App_ExportComposite(const char* path) {
+    if (!path || !path[0]) return false;
+    Image flat = ViewportManager_CompositeWithDither();
+    if (!flat.data) return false;
+    bool ok = ExportImage(flat, path);
+    UnloadImage(flat);
+    return ok;
+}
+
 /* ── App_Init ──────────────────────────────────────────────────────────── */
 
 void App_Init(AppState* state) {
     g_state = state;
 
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | (g_offscreenMode ? FLAG_WINDOW_HIDDEN : 0));
     SetTraceLogLevel(LOG_WARNING);
     InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT, "RePaint");
-    MaximizeWindow();
+    if (!g_offscreenMode) MaximizeWindow();
     GPU_Init();
     DrawSplash("Initializing...");
 
@@ -715,21 +731,23 @@ void App_Init(AppState* state) {
     Preset_ApplyDefault(state);
 
     // Restore last session if app_closed.re.png exists (runs after defaults so BParams persist)
-    char closePath[1024];
-    snprintf(closePath, sizeof(closePath), "%sSnaps/app_closed.re.png", GetApplicationDirectory());
-    FILE* f = fopen(closePath, "rb");
-    if (f) {
-        fclose(f);
-        Compositor_Shutdown(); Compositor_Init(); LayerStack_Shutdown(); LayerStack_Init();
-        if (LoadRePaint(closePath, &state->doc, state)) {
-            state->activeLayer = 0;
-            SyncCanvasFromDoc(&state->doc, NULL, NULL);
-            state->camera.target = Vector2{state->doc.window.ww * 0.5f, state->doc.window.wh * 0.5f};
-            if (g_recorder) g_recorder->Reset(DocOutPxW(&state->doc), DocOutPxH(&state->doc));
-            layersDirty = true;
-        } else {
+    if (g_sessionEnabled) {
+        char closePath[1024];
+        snprintf(closePath, sizeof(closePath), "%sSnaps/app_closed.re.png", GetApplicationDirectory());
+        FILE* f = fopen(closePath, "rb");
+        if (f) {
+            fclose(f);
             Compositor_Shutdown(); Compositor_Init(); LayerStack_Shutdown(); LayerStack_Init();
-            app_new_document(1024, 768, WHITE);
+            if (LoadRePaint(closePath, &state->doc, state)) {
+                state->activeLayer = 0;
+                SyncCanvasFromDoc(&state->doc, NULL, NULL);
+                state->camera.target = Vector2{state->doc.window.ww * 0.5f, state->doc.window.wh * 0.5f};
+                if (g_recorder) g_recorder->Reset(DocOutPxW(&state->doc), DocOutPxH(&state->doc));
+                layersDirty = true;
+            } else {
+                Compositor_Shutdown(); Compositor_Init(); LayerStack_Shutdown(); LayerStack_Init();
+                app_new_document(1024, 768, WHITE);
+            }
         }
     }
 }
@@ -986,30 +1004,32 @@ void App_Draw(AppState* state) {
 /* ── App_Close ─────────────────────────────────────────────────────────── */
 
 void App_Close(AppState* state) {
-    // Auto-save last state to Snaps/app_closed.re.png
-    const char* ad = GetApplicationDirectory();
-    char closeTmp[1024], closePath[1024];
-    snprintf(closeTmp, sizeof(closeTmp), "%sSnaps/app_closed.tmp.re.png", ad);
-    snprintf(closePath, sizeof(closePath), "%sSnaps/app_closed.re.png", ad);
-    if (SaveRePaint(closeTmp, &state->doc, state)) {
-        // Archive previous session file if it exists
-        FILE* f = fopen(closePath, "rb");
-        if (f) {
-            fclose(f);
-            time_t now = time(NULL);
-            struct tm* t = localtime(&now);
-            char archivePath[1024];
-            snprintf(archivePath, sizeof(archivePath), "%sSnaps/app_closed_%04d%02d%02d_%02d%02d%02d.re.png",
-                     ad, t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
-                     t->tm_hour, t->tm_min, t->tm_sec);
-            rename(closePath, archivePath);
+    if (g_sessionEnabled) {
+        // Auto-save last state to Snaps/app_closed.re.png
+        const char* ad = GetApplicationDirectory();
+        char closeTmp[1024], closePath[1024];
+        snprintf(closeTmp, sizeof(closeTmp), "%sSnaps/app_closed.tmp.re.png", ad);
+        snprintf(closePath, sizeof(closePath), "%sSnaps/app_closed.re.png", ad);
+        if (SaveRePaint(closeTmp, &state->doc, state)) {
+            // Archive previous session file if it exists
+            FILE* f = fopen(closePath, "rb");
+            if (f) {
+                fclose(f);
+                time_t now = time(NULL);
+                struct tm* t = localtime(&now);
+                char archivePath[1024];
+                snprintf(archivePath, sizeof(archivePath), "%sSnaps/app_closed_%04d%02d%02d_%02d%02d%02d.re.png",
+                         ad, t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
+                         t->tm_hour, t->tm_min, t->tm_sec);
+                rename(closePath, archivePath);
+            }
+            rename(closeTmp, closePath);
         }
-        rename(closeTmp, closePath);
-    }
-    if (g_recorder) {
-        char rpPath[1024];
-        snprintf(rpPath, sizeof(rpPath), "%sSnaps/app_closed.re.play", ad);
-        g_recorder->Save(rpPath);
+        if (g_recorder) {
+            char rpPath[1024];
+            snprintf(rpPath, sizeof(rpPath), "%sSnaps/app_closed.re.play", ad);
+            g_recorder->Save(rpPath);
+        }
     }
 
     networkBroker.SaveConfig();

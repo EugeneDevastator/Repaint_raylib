@@ -20,6 +20,12 @@ NetworkBroker::NetworkBroker() {
     sockfd     = SOCK_INVALID;
     appState   = NULL;
     configPath[0] = '\0';
+    persistConfig = true;
+    verboseNet = false;
+    rxSegments = 0;
+    rxActions = 0;
+    rxLayerActions = 0;
+    rxPayloadBytes = 0;
     strcpy(serverAddr, "127.0.0.1");
     serverPort    = NET_PORT;
     ownName[0]    = '\0';
@@ -30,6 +36,7 @@ NetworkBroker::NetworkBroker() {
     segTail       = 0;
     recvThread    = NULL;
     threadRunning = false;
+    linkLost      = false;
     recvPos       = 0;
     recvNeed      = NET_HEADER_SIZE;
     layersDirty   = false;
@@ -53,6 +60,7 @@ void NetworkBroker::RecvThreadFunc(NetworkBroker* self) {
 
     while (self->threadRunning) {
         if (!sock_recv_all(self->sockfd, headerBuf, NET_HEADER_SIZE)) {
+            self->linkLost = true;
             self->threadRunning = false;
             break;
         }
@@ -61,6 +69,7 @@ void NetworkBroker::RecvThreadFunc(NetworkBroker* self) {
         head.Deserialize(headerBuf);
 
         if (head.Hsize > (uint32_t)(RECV_BUF_SIZE - NET_HEADER_SIZE)) {
+            self->linkLost = true;
             self->threadRunning = false;
             break;
         }
@@ -72,6 +81,7 @@ void NetworkBroker::RecvThreadFunc(NetworkBroker* self) {
         if (head.Hsize > 0) {
             if (!sock_recv_all(self->sockfd, payload, head.Hsize)) {
                 free(payload);
+                self->linkLost = true;
                 self->threadRunning = false;
                 break;
             }
@@ -84,6 +94,12 @@ void NetworkBroker::RecvThreadFunc(NetworkBroker* self) {
 
         {
             std::lock_guard<std::mutex> lock(self->pktMtx);
+            if (self->pktQueue.size() >= (size_t)MAX_QUEUED_PKTS) {
+                // Peer is outrunning the frame loop: drop the oldest packet
+                // instead of growing without bound.
+                free(self->pktQueue.front().data);
+                self->pktQueue.pop();
+            }
             self->pktQueue.push(pkt);
         }
     }
@@ -111,19 +127,27 @@ bool NetworkBroker::Connect(const char* addr, int port) {
     strncpy(serverAddr, addr, sizeof(serverAddr) - 1);
     serverPort    = port;
     state         = NS_CONNECTING;
+    linkLost      = false;
     threadRunning = true;
     recvThread    = new std::thread(RecvThreadFunc, this);
 
     sAuth auth;
+    memset(&auth, 0, sizeof(auth));
     strncpy(auth.uname, username, sizeof(auth.uname) - 1);
     auth.upass[0] = '\0';
     auth.aType    = atLogin;
+    auth.protoVer = (uint8_t)NET_PROTO_VER;
 
     uint8_t authBuf[1024];
     size_t  authSz = auth.Serialize(authBuf, sizeof(authBuf));
     SendPacket(sdAuth, authBuf, (uint32_t)authSz);
-    state = NS_AUTH_SENT;
 
+    // SendPacket() may have torn the link down on failure; don't leave a
+    // zombie NS_AUTH_SENT state over an invalid socket.
+    if (state == NS_DISCONNECTED || sockfd == SOCK_INVALID)
+        return false;
+
+    state = NS_AUTH_SENT;
     snprintf(statusMsg, sizeof(statusMsg), "Authenticating as %s...", username);
     return true;
 }
@@ -151,9 +175,16 @@ void NetworkBroker::Disconnect() {
     }
 
     state     = NS_DISCONNECTED;
+    linkLost  = false;
     ownName[0] = '\0';
     userCount  = 0;
     snprintf(statusMsg, sizeof(statusMsg), "Disconnected");
+}
+
+void NetworkBroker::SetUsername(const char* name) {
+    if (!name || !name[0]) return;
+    strncpy(username, name, sizeof(username) - 1);
+    username[sizeof(username) - 1] = '\0';
 }
 
 /* ── Send ───────────────────────────────────────────────────────────────── */
@@ -202,6 +233,13 @@ void NetworkBroker::on_segment(const SegmentData& seg) {
 void NetworkBroker::poll(AppState* st) {
     this->appState = st;
 
+    // The receive thread exits on link failure. Tear the connection down on
+    // the main thread so socket state and the UI stay in sync.
+    if (linkLost && state != NS_DISCONNECTED) {
+        snprintf(statusMsg, sizeof(statusMsg), "Connection lost");
+        Disconnect();
+    }
+
     // Drain segments for remote send (rendering is via StrokeThrottle)
     while (segHead != segTail) {
         SegmentData& d = segQueue[segHead];
@@ -226,18 +264,27 @@ void NetworkBroker::poll(AppState* st) {
 /* ── Packet dispatch ────────────────────────────────────────────────────── */
 
 void NetworkBroker::ProcessReceived(uint8_t hid, uint8_t* data, uint32_t size) {
+    rxPayloadBytes += size;
     switch (hid) {
     case sdLogin:
         snprintf(statusMsg, sizeof(statusMsg), "Server requested auth for %s", username);
         break;
 
     case sdLoginS: {
+        if (size < 2) {
+            snprintf(statusMsg, sizeof(statusMsg), "Malformed login response");
+            Disconnect();
+            break;
+        }
         char name[256] = "";
         SZstring_unpack(data, size, name, sizeof(name));
         state = NS_CONNECTED;
         strncpy(ownName,      name, sizeof(ownName)      - 1);
+        ownName[sizeof(ownName) - 1] = '\0';
         strncpy(username,     name, sizeof(username)     - 1);
+        username[sizeof(username) - 1] = '\0';
         strncpy(userNames[0], name, sizeof(userNames[0]) - 1);
+        userNames[0][sizeof(userNames[0]) - 1] = '\0';
         userCount = 1;
         snprintf(statusMsg, sizeof(statusMsg), "Connected as %s", name);
         showUI = false;
@@ -246,9 +293,12 @@ void NetworkBroker::ProcessReceived(uint8_t hid, uint8_t* data, uint32_t size) {
     }
 
     case sdAction: {
-        if (!appState) break;
         d_Action act;
         if (Action_Deserialize(&act, data, size)) {
+            rxActions++;
+            if (verboseNet)
+                fprintf(stderr, "[net] rx action tool=%d layer=%d\n", act.ToolID, act.layer);
+            if (!appState) break;
             SegmentData seg;
             memset(&seg, 0, sizeof(seg));
             seg.pos1 = act.Stroke.pos1;
@@ -264,8 +314,11 @@ void NetworkBroker::ProcessReceived(uint8_t hid, uint8_t* data, uint32_t size) {
             seg.seed = act.Brush.Realb.seed;
             seg.tool = act.ToolID;
             seg.seamless = 0;
+            seg.isStrokeStart = 1;
             seg.smudgeSrcX = seg.pos1.x;
             seg.smudgeSrcY = seg.pos1.y;
+            seg.userTexBucket = 0xFF;
+            seg.userTexSlot = 0xFF;
             seg.targetSlot = LayerStack_GetSlotID(act.layer);
             EnqueueRemoteSegment(seg);
         }
@@ -273,10 +326,17 @@ void NetworkBroker::ProcessReceived(uint8_t hid, uint8_t* data, uint32_t size) {
     }
 
     case sdSegment: {
-        if (!appState) break;
         SegmentData seg;
-        if (Segment_Deserialize(&seg, data, size))
+        if (Segment_Deserialize(&seg, data, size)) {
+            rxSegments++;
+            if (verboseNet)
+                fprintf(stderr, "[net] rx segment tool=%d pos1=(%.2f,%.2f) pos2=(%.2f,%.2f) slot=(%u,%u)\n",
+                        seg.tool, seg.pos1.x, seg.pos1.y, seg.pos2.x, seg.pos2.y,
+                        (unsigned)seg.targetSlot.bucket, (unsigned)seg.targetSlot.slot);
             EnqueueRemoteSegment(seg);
+        } else if (verboseNet) {
+            fprintf(stderr, "[net] rx segment rejected (%u bytes)\n", size);
+        }
         break;
     }
 
@@ -290,8 +350,12 @@ void NetworkBroker::ProcessReceived(uint8_t hid, uint8_t* data, uint32_t size) {
     case sdUserAdded: {
         char name[256] = "";
         SZstring_unpack(data, size, name, sizeof(name));
-        if (userCount < 64) {
+        bool already = false;
+        for (int i = 0; i < userCount; i++)
+            if (strcmp(userNames[i], name) == 0) { already = true; break; }
+        if (!already && userCount < 64) {
             strncpy(userNames[userCount], name, sizeof(userNames[userCount]) - 1);
+            userNames[userCount][sizeof(userNames[userCount]) - 1] = '\0';
             userCount++;
         }
         snprintf(statusMsg, sizeof(statusMsg), "User joined: %s", name);
@@ -314,7 +378,7 @@ void NetworkBroker::ProcessReceived(uint8_t hid, uint8_t* data, uint32_t size) {
     }
 
     case sdLAction: {
-        if (!appState || size < 3) break;
+        if (size < 3) break;
         char   senderName[256] = "";
         size_t nameBytes = SZstring_unpack(data, size, senderName, sizeof(senderName));
         if (nameBytes == 0 || nameBytes >= size) break;
@@ -322,6 +386,12 @@ void NetworkBroker::ProcessReceived(uint8_t hid, uint8_t* data, uint32_t size) {
         d_LAction lact;
         if (!LAction_Deserialize(&lact, data + nameBytes, size - (uint32_t)nameBytes)) break;
 
+        rxLayerActions++;
+        if (verboseNet)
+            fprintf(stderr, "[net] rx layer-action act=%d layer=%d from=%s\n",
+                    lact.ActID, lact.layer, senderName);
+
+        if (!appState) break;
         switch (lact.ActID) {
         case laAdd: {
             int insertAfter = lact.layer < 0 ? 0 : lact.layer;
@@ -405,8 +475,22 @@ void NetworkBroker::SendSegment(const SegmentData& seg) {
     if (sz > 0) SendPacket(sdSegment, buf, (uint32_t)sz);
 }
 
-void NetworkBroker::EnqueueRemoteSegment(const SegmentData& seg) {
-    if (g_throttle) g_throttle->Push(seg);
+void NetworkBroker::EnqueueRemoteSegment(const SegmentData& segIn) {
+    if (!g_throttle) return;
+
+    SegmentData seg = segIn;
+    // A peer may reference a layer slot we do not share (different document
+    // or layer count). Fall back to the active layer so strokes still land
+    // somewhere visible instead of silently disappearing.
+    if (!TM_IsValid(seg.targetSlot) || seg.targetSlot.bucket != TM_BUCKET_LAYER) {
+        if (appState && appState->activeLayer >= 0 && appState->activeLayer < LayerStack_Count())
+            seg.targetSlot = LayerStack_GetSlotID(appState->activeLayer);
+    } else if (TM_Get(seg.targetSlot) == NULL) {
+        if (appState && appState->activeLayer >= 0 && appState->activeLayer < LayerStack_Count())
+            seg.targetSlot = LayerStack_GetSlotID(appState->activeLayer);
+    }
+
+    g_throttle->Push(seg);
 }
 
 /* ── Config ─────────────────────────────────────────────────────────────── */
@@ -425,6 +509,7 @@ void NetworkBroker::LoadConfig(const char* path) {
 }
 
 void NetworkBroker::SaveConfig() {
+    if (!persistConfig) return;
     AppConfig cfg;
     strncpy(cfg.lastServer,   serverAddr, sizeof(cfg.lastServer)   - 1);
     strncpy(cfg.lastUsername, username,   sizeof(cfg.lastUsername) - 1);
@@ -469,48 +554,4 @@ void NetworkBroker::DrawConnectionUI(void) {
     ImGui::End();
 }
 
-/* ── sAuth serialization ────────────────────────────────────────────────── */
-
-size_t sAuth::Serialize(uint8_t* buf, size_t cap) const {
-    size_t off  = 0;
-    size_t ulen = strlen(uname);
-    size_t plen = strlen(upass);
-    if (cap < 1 + 2 + ulen + 2 + plen) return 0;
-    buf[off++] = aType;
-    uint16_t un = (uint16_t)(ulen > 65535 ? 65535 : ulen);
-    buf[off++] = (uint8_t)(un >> 8);
-    buf[off++] = (uint8_t)(un);
-    memcpy(buf + off, uname, un); off += un;
-    uint16_t pn = (uint16_t)(plen > 65535 ? 65535 : plen);
-    buf[off++] = (uint8_t)(pn >> 8);
-    buf[off++] = (uint8_t)(pn);
-    memcpy(buf + off, upass, pn); off += pn;
-    return off;
-}
-
-bool sAuth::Deserialize(const uint8_t* buf, size_t len) {
-    size_t off = 0;
-    if (off + 1 > len) return false;
-    aType = buf[off++];
-    size_t used = SZstring_unpack(buf + off, len - off, uname, sizeof(uname));
-    off += used;
-    SZstring_unpack(buf + off, len - off, upass, sizeof(upass));
-    return true;
-}
-
-/* ── stUserState serialization ──────────────────────────────────────────── */
-
-size_t stUserState::Serialize(uint8_t* buf, size_t cap) const {
-    size_t off = 0;
-    if (cap < 1) return 0;
-    buf[off++] = Ustate;
-    size_t sz = SZstring(Uname, buf + off, cap - off);
-    return off + sz;
-}
-
-bool stUserState::Deserialize(const uint8_t* buf, size_t len) {
-    if (len < 1) return false;
-    Ustate = buf[0];
-    SZstring_unpack(buf + 1, len - 1, Uname, sizeof(Uname));
-    return true;
-}
+/* ── Config ─────────────────────────────────────────────────────────────── */

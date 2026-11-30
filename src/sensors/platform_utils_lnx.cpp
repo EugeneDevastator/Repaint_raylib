@@ -12,3 +12,5 @@ void Platform_OpenURL(const char* url) {
     snprintf(cmd, sizeof(cmd), "xdg-open \"%s\"", url);
     system(cmd);
 }
+
+void Platform_HideOwnConsole(void) {}

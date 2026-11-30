@@ -7,6 +7,7 @@
 #include <thread>
 #include <mutex>
 #include <queue>
+#include <atomic>
 
 enum NetState {
     NS_DISCONNECTED,
@@ -25,6 +26,7 @@ struct ReceivedPacket {
 struct NetworkBroker : ICommandBroker {
     static const int CMD_CAPACITY  = 4096;
     static const int RECV_BUF_SIZE = 65536;
+    static const int MAX_QUEUED_PKTS = 4096;
 
     NetState state;
     sock_t   sockfd;
@@ -41,7 +43,8 @@ struct NetworkBroker : ICommandBroker {
     volatile int segTail;
 
     std::thread* recvThread;
-    bool         threadRunning;
+    std::atomic<bool> threadRunning;
+    std::atomic<bool> linkLost;
     uint8_t      recvBuf[RECV_BUF_SIZE];
     uint32_t     recvPos;
     uint32_t     recvNeed;
@@ -55,6 +58,13 @@ struct NetworkBroker : ICommandBroker {
     bool layersDirty;
 
     char configPath[1024];
+    bool persistConfig;
+    bool verboseNet;
+
+    std::atomic<uint32_t> rxSegments;
+    std::atomic<uint32_t> rxActions;
+    std::atomic<uint32_t> rxLayerActions;
+    std::atomic<uint64_t> rxPayloadBytes;
 
     NetworkBroker();
     ~NetworkBroker();
@@ -64,6 +74,7 @@ struct NetworkBroker : ICommandBroker {
 
     bool Connect(const char* addr, int port);
     void Disconnect();
+    void SetUsername(const char* name);
     bool IsConnected() const { return state == NS_CONNECTED; }
 
     void SendPacket(uint8_t hid, const uint8_t* data, uint32_t size);

@@ -325,6 +325,12 @@ void App_Close(AppState* state);
 bool App_IsDialogActive(void);
 void UpdateUI(AppState* state);
 
+// Offscreen / automation switches (must be set before App_Init)
+void App_SetOffscreen(bool on);
+bool App_IsOffscreen(void);
+void App_SetSessionEnabled(bool on);
+bool App_ExportComposite(const char* path);
+
 
 
 // File format

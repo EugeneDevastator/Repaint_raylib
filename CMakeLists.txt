@@ -149,6 +149,8 @@ set(SOURCES
     src/network/network_broker.cpp
     src/network/sock_platform.cpp
     src/network/test_broker.cpp
+    src/network/net_selftest.cpp
+    src/headless.cpp
     # ── external ──────────────────────────────────────────────────────
     dialog/dialog.c
     raylib_utils/RaylibUtils.c

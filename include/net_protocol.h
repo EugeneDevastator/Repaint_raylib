@@ -8,6 +8,14 @@
 #define NET_PORT 33789
 #define NET_HEADER_SIZE 5
 
+/* Wire protocol version. Bump when any serialized payload layout changes.
+ * Sent in the auth packet so a peer can reject incompatible builds instead
+ * of silently mis-parsing structs. */
+#define NET_PROTO_VER 3
+
+/* Version byte stored at the start of a serialized SegmentData payload. */
+#define SEGMENT_WIRE_VER 2
+
 enum ConnectionMode {
     emServer,
     emGServer,
@@ -20,8 +28,9 @@ enum dStates {
     sdAction,
     sdSegment,
     sdSection,
-    sdLAction,
-    sdGetName,
+    // Relay servers must prefix sdLAction payloads with str(senderName);
+    // the receiver parses that prefix before the d_LAction body.
+    sdLAction,    sdGetName,
     sdGetPass,
     sdGetMsg,
     sdLogin,
@@ -87,6 +96,7 @@ struct sAuth {
     char uname[256];
     char upass[256];
     uint8_t aType;
+    uint8_t protoVer;   // NET_PROTO_VER at time of connect
 
     size_t Serialize(uint8_t* buf, size_t cap) const;
     bool Deserialize(const uint8_t* buf, size_t len);

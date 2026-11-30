@@ -11,11 +11,15 @@
   #include <arpa/inet.h>
   #include <unistd.h>
   #include <errno.h>
+  #include <sys/select.h>
+  #include <netdb.h>
 #endif
 
 #include "sock_platform.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <limits.h>
 
 /* ── helpers to convert opaque handle ──────────────────────────────────── */
 
@@ -29,13 +33,47 @@
   static sock_t from_native(int s)   { return (sock_t)s; }
 #endif
 
+/* Wait (bounded) until the socket is writable/readable. Needed because a
+ * blocking socket can still report EWOULDBLOCK/WSAEWOULDBLOCK on some
+ * platforms; dropping the rest of a packet would desync the stream. */
+static int sock_wait(sock_t s, int forWrite) {
+#ifdef _WIN32
+    SOCKET ns = to_native(s);
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(ns, &set);
+    struct timeval tv;
+    tv.tv_sec  = 5;
+    tv.tv_usec = 0;
+    int rc = forWrite ? select(0, NULL, &set, NULL, &tv)
+                      : select(0, &set,  NULL, NULL, &tv);
+    return rc > 0;
+#else
+    int ns = to_native(s);
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(ns, &set);
+    struct timeval tv;
+    tv.tv_sec  = 5;
+    tv.tv_usec = 0;
+    int rc = forWrite ? select(ns + 1, NULL, &set, NULL, &tv)
+                      : select(ns + 1, &set,  NULL, NULL, &tv);
+    return rc > 0;
+#endif
+}
+
 /* ── Windows ────────────────────────────────────────────────────────────── */
 
 #ifdef _WIN32
 
 static char s_errbuf[128];
 
+static void sock_set_error(const char* what, int code) {
+    snprintf(s_errbuf, sizeof(s_errbuf), "%s (%d)", what, code);
+}
+
 const char* sock_last_error(void) {
+    if (s_errbuf[0]) return s_errbuf;
     snprintf(s_errbuf, sizeof(s_errbuf), "WSA error %d", WSAGetLastError());
     return s_errbuf;
 }
@@ -61,12 +99,18 @@ void sock_disconnect(sock_t s) {
 int sock_send_all(sock_t s, const uint8_t* buf, size_t len) {
     SOCKET ns = to_native(s);
     while (len > 0) {
-        int n = send(ns, (const char*)buf, (int)len, 0);
+        int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
+        int n = send(ns, (const char*)buf, chunk, 0);
         if (n == SOCKET_ERROR) {
             int e = WSAGetLastError();
-            if (e == WSAEWOULDBLOCK) return 1;
+            if (e == WSAEINTR) continue;
+            if (e == WSAEWOULDBLOCK || e == WSAENOBUFS) {
+                if (sock_wait(s, 1)) continue;
+                return 0;
+            }
             return 0;
         }
+        if (n == 0) return 0;
         buf += n;
         len -= (size_t)n;
     }
@@ -76,8 +120,17 @@ int sock_send_all(sock_t s, const uint8_t* buf, size_t len) {
 int sock_recv_all(sock_t s, uint8_t* buf, size_t len) {
     SOCKET ns = to_native(s);
     while (len > 0) {
-        int n = recv(ns, (char*)buf, (int)len, 0);
-        if (n <= 0) return 0;
+        int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
+        int n = recv(ns, (char*)buf, chunk, 0);
+        if (n == 0) return 0;
+        if (n == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (e == WSAEINTR) continue;
+            if (e == WSAEWOULDBLOCK) {
+                if (sock_wait(s, 0)) continue;
+            }
+            return 0;
+        }
         buf += n;
         len -= (size_t)n;
     }
@@ -85,18 +138,44 @@ int sock_recv_all(sock_t s, uint8_t* buf, size_t len) {
 }
 
 sock_t sock_connect(const char* addr, int port) {
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) return SOCK_INVALID;
+    s_errbuf[0] = '\0';
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
 
-    struct sockaddr_in srv;
-    memset(&srv, 0, sizeof(srv));
-    srv.sin_family = AF_INET;
-    srv.sin_port   = htons((uint16_t)port);
-    if (inet_pton(AF_INET, addr, &srv.sin_addr) <= 0) {
-        closesocket(s); return SOCK_INVALID;
+    char portStr[16];
+    snprintf(portStr, sizeof(portStr), "%d", port);
+
+    struct addrinfo* res = NULL;
+    int gai = getaddrinfo(addr, portStr, &hints, &res);
+    if (gai != 0 || !res) {
+        sock_set_error("getaddrinfo", gai);
+        return SOCK_INVALID;
     }
-    if (connect(s, (struct sockaddr*)&srv, sizeof(srv)) == SOCKET_ERROR) {
-        closesocket(s); return SOCK_INVALID;
+
+    SOCKET s = INVALID_SOCKET;
+    int lastErr = 0;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) { lastErr = WSAGetLastError(); continue; }
+        if (getenv("REPAINT_NET_DEBUG")) {
+            struct sockaddr_in* sin = (struct sockaddr_in*)ai->ai_addr;
+            fprintf(stderr, "[sock] trying %s:%d family=%d type=%d\n",
+                    inet_ntoa(sin->sin_addr), (int)ntohs(sin->sin_port),
+                    ai->ai_family, ai->ai_socktype);
+        }
+        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) break;
+        lastErr = WSAGetLastError();
+        if (getenv("REPAINT_NET_DEBUG"))
+            fprintf(stderr, "[sock] connect failed: %d\n", lastErr);
+        closesocket(s);
+        s = INVALID_SOCKET;
+    }
+    freeaddrinfo(res);
+    if (s == INVALID_SOCKET) {
+        sock_set_error("connect", lastErr);
+        return SOCK_INVALID;
     }
     return from_native(s);
 }
@@ -153,11 +232,16 @@ void sock_disconnect(sock_t s) {
 int sock_send_all(sock_t s, const uint8_t* buf, size_t len) {
     int ns = to_native(s);
     while (len > 0) {
-        ssize_t n = send(ns, buf, len, MSG_DONTWAIT);
-        if (n <= 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+        ssize_t n = send(ns, buf, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+                if (sock_wait(s, 1)) continue;
+                return 0;
+            }
             return 0;
         }
+        if (n == 0) return 0;
         buf += n;
         len -= (size_t)n;
     }
@@ -168,7 +252,14 @@ int sock_recv_all(sock_t s, uint8_t* buf, size_t len) {
     int ns = to_native(s);
     while (len > 0) {
         ssize_t n = recv(ns, buf, len, 0);
-        if (n <= 0) return 0;
+        if (n == 0) return 0;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (sock_wait(s, 0)) continue;
+            }
+            return 0;
+        }
         buf += n;
         len -= (size_t)n;
     }
@@ -176,19 +267,28 @@ int sock_recv_all(sock_t s, uint8_t* buf, size_t len) {
 }
 
 sock_t sock_connect(const char* addr, int port) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return SOCK_INVALID;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
 
-    struct sockaddr_in srv;
-    memset(&srv, 0, sizeof(srv));
-    srv.sin_family = AF_INET;
-    srv.sin_port   = htons((uint16_t)port);
-    if (inet_pton(AF_INET, addr, &srv.sin_addr) <= 0) {
-        close(s); return SOCK_INVALID;
+    char portStr[16];
+    snprintf(portStr, sizeof(portStr), "%d", port);
+
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(addr, portStr, &hints, &res) != 0 || !res)
+        return SOCK_INVALID;
+
+    int s = -1;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) continue;
+        if (connect(s, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(s);
+        s = -1;
     }
-    if (connect(s, (struct sockaddr*)&srv, sizeof(srv)) < 0) {
-        close(s); return SOCK_INVALID;
-    }
+    freeaddrinfo(res);
+    if (s < 0) return SOCK_INVALID;
     return from_native(s);
 }
 
