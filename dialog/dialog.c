@@ -93,7 +93,27 @@ static int  _persistFontSize = 26;
 
 static void _trimSlash(char* p) {
     size_t n = strlen(p);
-    while (n > 0 && (p[n-1] == '/' || p[n-1] == '\\')) p[--n] = '\0';
+    while (n > 0 && (p[n-1] == '/' || p[n-1] == '\\')) {
+        /* Keep the root separator: "/" on POSIX, "C:/" or "C:\" on Windows */
+        if (n == 3 && p[1] == ':' && (p[2] == '/' || p[2] == '\\')) break;
+        if (n == 1) break;
+        p[--n] = '\0';
+    }
+}
+
+static void _normalizeDirPath(char* p) {
+    _trimSlash(p);
+    /* "C:" is drive-relative on Windows; drive root requires a separator */
+    if (p[0] && p[1] == ':' && p[2] == '\0') {
+        p[2] = '/';
+        p[3] = '\0';
+    }
+}
+
+static void _setCurrentDir(const char* path) {
+    if (!path || !path[0]) return;
+    snprintf(g_dlg._currentDir, DIALOG_PATH_MAX, "%s", path);
+    _normalizeDirPath(g_dlg._currentDir);
 }
 
 static int _sortCol = 0;   // set per-sort by loadDir
@@ -208,17 +228,17 @@ static void _loadDir(void) {
 
 static void _navUp(void) {
     const char* p = GetPrevDirectoryPath(g_dlg._currentDir);
-    if (p && p[0]) { snprintf(g_dlg._currentDir, DIALOG_PATH_MAX, "%s", p); _trimSlash(g_dlg._currentDir); _loadDir(); }
+    if (p && p[0]) { _setCurrentDir(p); _loadDir(); }
 }
 
 static void _navInto(const char* path) {
-    if (DirectoryExists(path)) { snprintf(g_dlg._currentDir, DIALOG_PATH_MAX, "%s", path); _trimSlash(g_dlg._currentDir); _loadDir(); }
+    if (DirectoryExists(path)) { _setCurrentDir(path); _loadDir(); }
 }
 
 static void _initDir(void) {
     char app[DIALOG_PATH_MAX];
     snprintf(app, sizeof(app), "%s", GetApplicationDirectory());
-    _trimSlash(app);
+    _normalizeDirPath(app);
 
     /* Build Saves/ path safely without triggering truncation warnings */
     char saves[DIALOG_PATH_MAX + 8];
@@ -230,10 +250,7 @@ static void _initDir(void) {
     }
 
     const char* dir = (app[0] && DirectoryExists(saves)) ? saves : app;
-    size_t dl = strlen(dir);
-    if (dl >= DIALOG_PATH_MAX) dl = DIALOG_PATH_MAX - 1;
-    memcpy(g_dlg._currentDir, dir, dl);
-    g_dlg._currentDir[dl] = '\0';
+    _setCurrentDir(dir);
     _loadDir();
 }
 
@@ -814,12 +831,14 @@ void DialogOpen_Init(const char* title, const char* filter,
     if (filter) snprintf(g_dlg._filter, sizeof(g_dlg._filter), "%s", filter);
     g_dlg._filterActive = true;
     _initDir();
-    if (startDir && startDir[0] && DirectoryExists(startDir)) {
-        size_t dl = strlen(startDir);
-        if (dl >= DIALOG_PATH_MAX) dl = DIALOG_PATH_MAX - 1;
-        memcpy(g_dlg._currentDir, startDir, dl);
-        g_dlg._currentDir[dl] = '\0';
-        _loadDir();
+    if (startDir && startDir[0]) {
+        char normalized[DIALOG_PATH_MAX];
+        snprintf(normalized, sizeof(normalized), "%s", startDir);
+        _normalizeDirPath(normalized);
+        if (DirectoryExists(normalized)) {
+            _setCurrentDir(normalized);
+            _loadDir();
+        }
     }
 }
 
@@ -835,12 +854,14 @@ void DialogSaveAs_Init(const char* title, const char* filter,
         g_dlg._textLen = (int)strlen(defaultName); g_dlg._cursorPos = g_dlg._textLen;
     }
     _initDir();
-    if (startDir && startDir[0] && DirectoryExists(startDir)) {
-        size_t dl = strlen(startDir);
-        if (dl >= DIALOG_PATH_MAX) dl = DIALOG_PATH_MAX - 1;
-        memcpy(g_dlg._currentDir, startDir, dl);
-        g_dlg._currentDir[dl] = '\0';
-        _loadDir();
+    if (startDir && startDir[0]) {
+        char normalized[DIALOG_PATH_MAX];
+        snprintf(normalized, sizeof(normalized), "%s", startDir);
+        _normalizeDirPath(normalized);
+        if (DirectoryExists(normalized)) {
+            _setCurrentDir(normalized);
+            _loadDir();
+        }
     }
 }
 

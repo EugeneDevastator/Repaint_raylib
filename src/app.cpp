@@ -353,7 +353,9 @@ static void _updateWorkingDir(const char* path) {
     const char* sep2 = strrchr(path, '\\');
     if (sep2 > sep) sep = sep2;
     if (!sep) return;
-    size_t len = sep - path;
+    size_t len = (size_t)(sep - path);
+    if (len == 0) len = 1;                                /* "/file" -> "/" */
+    else if (len == 2 && path[1] == ':') len = 3;         /* "C:/file" -> "C:/" */
     if (len >= sizeof(g_fileWorkingDir)) len = sizeof(g_fileWorkingDir) - 1;
     memcpy(g_fileWorkingDir, path, len);
     g_fileWorkingDir[len] = '\0';
