@@ -241,17 +241,17 @@ claude formulas
         outRGB = dst.rgb*(1.0 - srcA) + ov*srcA;
         outA   = srcA + dst.a*(1.0 - srcA);
     } else if (mode == MODE_COLOR) {
-        vec3 srcLab = rgbToOklab(srcRGB);
-        vec3 dstLab = rgbToOklab(dst.rgb);
-        vec3 col = oklabToRgb(vec3(dstLab.x, srcLab.y, srcLab.z));
+        vec3 srcHSL = rgb2hsl(srcRGB);
+        vec3 dstHSL = rgb2hsl(dst.rgb);
+        vec3 col = hsl2rgb(vec3(srcHSL.x, srcHSL.y, dstHSL.z));
         outRGB = dst.rgb*(1.0 - srcA) + col*srcA;
-        outA   = srcA + dst.a*(1.0 - srcA);
+        outA   = dst.a;
     } else if (mode == MODE_LUMINOSITY) {
         vec3 srcLab = rgbToOklab(srcRGB);
         vec3 dstLab = rgbToOklab(dst.rgb);
         vec3 lum = oklabToRgb(vec3(srcLab.x, dstLab.y, dstLab.z));
         outRGB = dst.rgb*(1.0 - srcA) + lum*srcA;
-        outA   = srcA + dst.a*(1.0 - srcA);
+        outA   = dst.a;
     } else if (mode == MODE_SATURATION) {
         vec3 srcLab = rgbToOklab(srcRGB);
         vec3 dstLab = rgbToOklab(dst.rgb);
@@ -264,7 +264,7 @@ claude formulas
             sat = oklabToRgb(vec3(dstLab.x, srcLab.y, srcLab.z));
         }
         outRGB = dst.rgb*(1.0 - srcA) + sat*srcA;
-        outA   = srcA + dst.a*(1.0 - srcA);
+        outA   = dst.a;
     } else {
         outRGB = srcPremul + dst.rgb*(1.0 - srcA);
         outA   = srcA + dst.a*(1.0 - srcA);
