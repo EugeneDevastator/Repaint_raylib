@@ -38,31 +38,34 @@ jobs:
           path: repaint-linux.zip
 
   app-windows:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-make zip mingw-w64-x86_64-vulkan-headers mingw-w64-x86_64-vulkan-loader
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64 cmake ninja-build zip
 
       - name: Configure
-        shell: msys2 {0}
-        run: cmake --preset win64-release -DCMAKE_MAKE_PROGRAM=mingw32-make
+        run: |
+          cmake -B build/win64-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
+            -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ \
+            -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres
 
       - name: Build
-        shell: msys2 {0}
         run: cmake --build build/win64-release --target repaint --parallel
 
       - name: Package
-        shell: msys2 {0}
         run: |
           mkdir -p dist/repaint-windows
           cp build/win64-release/bin/repaint.exe dist/repaint-windows/
-          cp "$MINGW_PREFIX/bin/libwinpthread-1.dll"  dist/repaint-windows/
-          cp "$MINGW_PREFIX/bin/libgcc_s_seh-1.dll"   dist/repaint-windows/
-          cp "$MINGW_PREFIX/bin/libstdc++-6.dll"       dist/repaint-windows/
+          cp "$(x86_64-w64-mingw32-g++ -print-file-name=libwinpthread-1.dll)"  dist/repaint-windows/
+          cp "$(x86_64-w64-mingw32-g++ -print-file-name=libgcc_s_seh-1.dll)"   dist/repaint-windows/
+          cp "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++-6.dll)"       dist/repaint-windows/
           cp -r shaders   dist/repaint-windows/ 2>/dev/null || true
           cp -r resources dist/repaint-windows/ 2>/dev/null || true
           cd dist && zip -r ../repaint-windows.zip repaint-windows
@@ -73,32 +76,34 @@ jobs:
           path: repaint-windows.zip
 
   app-windows-32:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW32
-          suppress-deprecation-warnings: msystem-mingw32
-          install: mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-make zip
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-i686 cmake ninja-build zip
 
       - name: Configure
-        shell: msys2 {0}
-        run: cmake --preset win32-release -DCMAKE_MAKE_PROGRAM=mingw32-make
+        run: |
+          cmake -B build/win32-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_C_COMPILER=i686-w64-mingw32-gcc \
+            -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++ \
+            -DCMAKE_RC_COMPILER=i686-w64-mingw32-windres
 
       - name: Build
-        shell: msys2 {0}
         run: cmake --build build/win32-release --target repaint --parallel
 
       - name: Package
-        shell: msys2 {0}
         run: |
           mkdir -p dist/repaint-windows-32
           cp build/win32-release/bin/repaint.exe dist/repaint-windows-32/
-          cp "$MINGW_PREFIX/bin/libwinpthread-1.dll"  dist/repaint-windows-32/
-          cp "$MINGW_PREFIX/bin/libgcc_s_dw2-1.dll"   dist/repaint-windows-32/
-          cp "$MINGW_PREFIX/bin/libstdc++-6.dll"       dist/repaint-windows-32/
+          cp "$(i686-w64-mingw32-g++ -print-file-name=libwinpthread-1.dll)"  dist/repaint-windows-32/
+          cp "$(i686-w64-mingw32-g++ -print-file-name=libgcc_s_dw2-1.dll)"   dist/repaint-windows-32/
+          cp "$(i686-w64-mingw32-g++ -print-file-name=libstdc++-6.dll)"       dist/repaint-windows-32/
           cp -r shaders   dist/repaint-windows-32/ 2>/dev/null || true
           cp -r resources dist/repaint-windows-32/ 2>/dev/null || true
           cd dist && zip -r ../repaint-windows-32.zip repaint-windows-32
@@ -113,20 +118,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build in i386 container
+      - name: Install dependencies
         run: |
-          docker run --platform linux/386 --rm \
-            --dns 8.8.8.8 --dns 1.1.1.1 \
-            -v "$PWD":/src -w /src debian:bookworm-slim bash -c "
-              set -e
-              apt-get update
-              apt-get install -y build-essential cmake pkg-config zip ca-certificates \
-                libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
-                libxi-dev libxrender-dev libxfixes-dev libxext-dev \
-                libgl1-mesa-dev
-              cmake -B build/linux32 -DCMAKE_BUILD_TYPE=Release
-              cmake --build build/linux32 --target repaint --parallel
-            "
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib g++-multilib cmake ninja-build pkg-config zip \
+            libx11-dev:i386 libxrandr-dev:i386 libxinerama-dev:i386 libxcursor-dev:i386 \
+            libxi-dev:i386 libxrender-dev:i386 libxfixes-dev:i386 libxext-dev:i386 \
+            libgl1-mesa-dev:i386
+
+      - name: Configure
+        env:
+          PKG_CONFIG_LIBDIR: /usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig
+        run: |
+          cmake -B build/linux32 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 \
+            -DCMAKE_EXE_LINKER_FLAGS=-m32 \
+            -DCMAKE_SHARED_LINKER_FLAGS=-m32 \
+            -DCMAKE_MODULE_LINKER_FLAGS=-m32
+
+      - name: Build
+        run: cmake --build build/linux32 --target repaint --parallel
 
       - name: Package
         run: |
