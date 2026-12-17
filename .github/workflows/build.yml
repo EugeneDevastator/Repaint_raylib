@@ -213,6 +213,7 @@ jobs:
       - name: Preserve release metadata and extra assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           mkdir -p preserved
           : > release_body.md
@@ -237,7 +238,8 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: Latest Build
           body_path: release_body.md
-          prerelease: true
+          prerelease: false
+          make_latest: true
           files: |
             repaint-linux.zip
             repaint-windows.zip
@@ -248,6 +250,7 @@ jobs:
       - name: Restore preserved release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if compgen -G "preserved/*" > /dev/null; then
             gh release upload latest preserved/* --clobber
