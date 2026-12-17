@@ -188,6 +188,9 @@ jobs:
       - app-mac
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-latest-release
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -207,11 +210,33 @@ jobs:
         with:
           name: app-mac
 
+      - name: Preserve release metadata and extra assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p preserved
+          : > release_body.md
+          if gh release view latest >/dev/null 2>&1; then
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.body // ""' > release_body.md
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.assets[].name' | while IFS= read -r asset; do
+              case "$asset" in
+                repaint-linux.zip|repaint-windows.zip|repaint-windows-32.zip|repaint-linux-32.zip|repaint-mac.zip)
+                  ;;
+                *)
+                  gh release download latest --pattern "$asset" --dir preserved
+                  ;;
+              esac
+            done
+            gh release delete latest --yes --cleanup-tag
+          fi
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
+          target_commitish: ${{ github.sha }}
           name: Latest Build
+          body_path: release_body.md
           prerelease: true
           files: |
             repaint-linux.zip
@@ -219,3 +244,11 @@ jobs:
             repaint-windows-32.zip
             repaint-linux-32.zip
             repaint-mac.zip
+
+      - name: Restore preserved release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if compgen -G "preserved/*" > /dev/null; then
+            gh release upload latest preserved/* --clobber
+          fi
