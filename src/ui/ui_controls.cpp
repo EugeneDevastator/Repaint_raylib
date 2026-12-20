@@ -6,9 +6,9 @@
 const char* g_blendModeNames[] = {
     "N-Gamma","N-Linear","N-OKLab","EraseA","EraseColor","Screen",
     "Color Dodge","Lighten","Darken","Burn","Multiply","Overlay","Color",
-    "Luminosity","Saturation","LinDodge","LinLight"
+    "Luminosity","Saturation","LinDodge","LinLight","Hue"
 };
-extern const int g_blendModeCount = 17;
+extern const int g_blendModeCount = 18;
 
 Texture2D penModeTex[PEN_MODE_COUNT];
 static const char* PenIconNames[PEN_MODE_COUNT] = {

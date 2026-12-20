@@ -169,9 +169,9 @@ void LeftPanel_Draw(AppState* state) {
         static const char* names[] = {
             "N-Gamma","N-OKLab","N-Linear","Overlay","EraseA","EraseColor",
             "Darken","Lighten","Multiply","Screen","Burn","Color Dodge",
-            "Luminosity","Color","LinLight","Saturation","LinDodge"
+            "Luminosity","Color","Hue","LinLight","Saturation","LinDodge"
         };
-        static const int map[] = {0,2,1,11,3,4,8,7,10,5,9,6,13,12,16,14,15};
+        static const int map[] = {0,2,1,11,3,4,8,7,10,5,9,6,13,12,17,16,14,15};
         int n = sizeof(map) / sizeof(map[0]);
         int sel = 0;
         uint8_t curBm = state->currentBrush.Realb.bmidx;
