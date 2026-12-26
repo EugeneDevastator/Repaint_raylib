@@ -153,6 +153,8 @@ set(SOURCES
     src/headless.cpp
     # ── external ──────────────────────────────────────────────────────
     dialog/dialog.c
+    dev_report/dev_report.c
+    dev_report/dev_report_raylib.c
     raylib_utils/RaylibUtils.c
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -218,6 +220,7 @@ target_include_directories(repaint PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
     ${CMAKE_CURRENT_SOURCE_DIR}/src/http
     ${CMAKE_CURRENT_SOURCE_DIR}/dialog
+    ${CMAKE_CURRENT_SOURCE_DIR}/dev_report
     ${CMAKE_CURRENT_SOURCE_DIR}/raylib_utils
     ${CMAKE_CURRENT_SOURCE_DIR}/LocalPlayer
     ${imgui_SOURCE_DIR}

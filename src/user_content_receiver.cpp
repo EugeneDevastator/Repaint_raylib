@@ -153,7 +153,7 @@ static void OnPasteResult(DialogResult r) {
 }
 
 static void ClipboardImageHandler(int w, int h, const unsigned char* rgba) {
-    if (Dialog_IsActive()) return;
+    if (App_IsDialogActive()) return;
 
     free(s_clipboardPixels); s_clipboardPixels = NULL;
     free(s_clipboardPixels16); s_clipboardPixels16 = NULL;
@@ -169,7 +169,7 @@ static void ClipboardImageHandler(int w, int h, const unsigned char* rgba) {
 }
 
 static void ClipboardImage16Handler(int w, int h, const uint16_t* rgba16) {
-    if (Dialog_IsActive()) return;
+    if (App_IsDialogActive()) return;
 
     free(s_clipboardPixels); s_clipboardPixels = NULL;
     free(s_clipboardPixels16); s_clipboardPixels16 = NULL;
@@ -185,7 +185,7 @@ static void ClipboardImage16Handler(int w, int h, const uint16_t* rgba16) {
 }
 
 static void ClipboardFileHandler(const char* path) {
-    if (Dialog_IsActive()) return;
+    if (App_IsDialogActive()) return;
 
     strncpy(s_pendingPath, path, sizeof(s_pendingPath) - 1);
     s_pendingPath[sizeof(s_pendingPath) - 1] = '\0';
@@ -210,7 +210,7 @@ void UserContent_Init(void) {
 void UserContent_Update(AppState* state) {
     s_state = state;
 
-    if (Dialog_IsActive()) return;
+    if (App_IsDialogActive()) return;
 
     if (s_pendingPath[0] == '\0') {
         if (IsFileDropped()) {

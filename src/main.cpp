@@ -159,7 +159,10 @@ int main(int argc, char** argv) {
     while (!WindowShouldClose()) {
         Tablet_UpdateModulators();
         Clipboard_Update();
-        if (!App_IsDialogActive()) {
+        bool devReportConsumed = false;
+        if (!App_IsOtherDialogActive())
+            devReportConsumed = App_DevReportHandleInput();
+        if (!devReportConsumed && !App_IsDialogActive()) {
             UpdateUI(&state);
             viewport.broker = g_useTestBroker
                 ? (ICommandBroker*)&g_testBroker

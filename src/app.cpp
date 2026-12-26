@@ -11,6 +11,8 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "dialog.h"
+#include "dev_report.h"
+#include "dev_report_raylib.h"
 #include "network_broker.h"
 #include "test_broker.h"
 #include "ui_leftpanel.h"
@@ -139,6 +141,176 @@ static void DrawSplash(const char* msg) {
 
 /* ── File dialog / path state ──────────────────────────────────────────── */
 static AppState* g_state = NULL;
+static char g_currentFilePath[1024] = "";
+
+/* ── Developer report overlay ──────────────────────────────────────────── */
+static DevReportService g_devReportService;
+static DevReportRaylibUi g_devReportUi;
+static DevReportFileWriter g_devReportWriter;
+static Font g_devReportFont = {0};
+static bool g_devReportInitialized = false;
+static bool g_devReportBlockImGui = false;
+
+static const char* DevReport_HudName(int hud) {
+    switch (hud) {
+        case HUD_QUICK:       return "QuickHud";
+        case HUD_LAYER_XFORM: return "LayerXform";
+        case HUD_CANVAS_XFORM:return "CanvasXform";
+        case HUD_NN:          return "NNHud";
+        case HUD_SD:          return "SDHud";
+        case HUD_WARP:        return "WarpHud";
+        default:              return "None";
+    }
+}
+
+static const char* DevReport_ModeName(int mode) {
+    switch (mode) {
+        case eBrush:      return "Brush";
+        case eSmudge:     return "Smudge";
+        case ePolyStripe: return "PolyStripe";
+        case eDistort:    return "Distort";
+        case eContrast:   return "Contrast";
+        case eSingleStamp:return "SingleStamp";
+        default:          return "Unknown";
+    }
+}
+
+static void DevReport_TomlEscape(const char* src, char* dst, size_t dst_size) {
+    if (!dst || dst_size == 0) return;
+    if (!src) src = "";
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 2 < dst_size; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\\' || c == '"') {
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        } else if (c == '\n') {
+            dst[j++] = '\\';
+            dst[j++] = 'n';
+        } else if (c == '\r') {
+            dst[j++] = '\\';
+            dst[j++] = 'r';
+        } else if (c == '\t') {
+            dst[j++] = '\\';
+            dst[j++] = 't';
+        } else if (c < 0x20) {
+            if (j + 6 >= dst_size) break;
+            j += (size_t)snprintf(dst + j, dst_size - j, "\\u%04x", c);
+        } else {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+static bool DevReport_CaptureUiPath(void* user, char* out, size_t out_size) {
+    AppState* state = (AppState*)user;
+    snprintf(out, out_size, "RePaint > %s > %s",
+             DevReport_HudName(g_activeHud),
+             DevReport_ModeName(state ? state->mode : eBrush));
+    return true;
+}
+
+static bool DevReport_CaptureAppState(void* user, DevReportArtifactList* out) {
+    AppState* state = (AppState*)user;
+    if (!state || !out) return false;
+    char current_file[1024];
+    DevReport_TomlEscape(g_currentFilePath, current_file, sizeof(current_file));
+    char ui_state[2048];
+    snprintf(ui_state, sizeof(ui_state),
+             "format = 1\n"
+             "active_hud = \"%s\"\n"
+             "mode = \"%s\"\n"
+             "panels_visible = %s\n"
+             "active_layer = %d\n"
+             "layer_count = %d\n"
+             "canvas_width = %d\n"
+             "canvas_height = %d\n"
+             "camera_zoom = %.6f\n"
+             "camera_target = [%.3f, %.3f]\n"
+             "current_file = \"%s\"\n",
+             DevReport_HudName(g_activeHud), DevReport_ModeName(state->mode),
+             g_panelsVisible ? "true" : "false",
+             state->activeLayer, LayerStack_Count(),
+             DocOutPxW(&state->doc), DocOutPxH(&state->doc),
+             state->camera.zoom, state->camera.target.x, state->camera.target.y,
+             current_file);
+    bool ok = DevReportArtifactList_AddText(out, "ui_state.toml", ui_state);
+
+    char game_state[2048];
+    snprintf(game_state, sizeof(game_state),
+             "format = 1\n"
+             "seamless_paint = %s\n"
+             "seamless_preview = %s\n"
+             "pixel_perfect = %s\n"
+             "erase_mode = %d\n"
+             "color_hue = %.6f\n"
+             "color_sat = %.6f\n"
+             "color_lit = %.6f\n"
+             "brush_radius = %.6f\n"
+             "brush_opacity = %.6f\n"
+             "brush_blend_mode = %d\n",
+             g_seamlessPaint ? "true" : "false",
+             g_seamlessPreview ? "true" : "false",
+             g_pixelPerfect ? "true" : "false",
+             state->eraseMode,
+             colorHue, colorSat, colorLit,
+             state->currentBrush.Realb.rad_out,
+             state->currentBrush.Realb.opacity,
+             (int)state->currentBrush.Realb.bmidx);
+    ok = DevReportArtifactList_AddText(out, "game_state.toml", game_state) && ok;
+    return ok;
+}
+
+static bool DevReport_CaptureScreenshot(void* user, DevReportArtifactList* out) {
+    (void)user;
+    if (!out) return false;
+    Image screen = LoadImageFromScreen();
+    if (!screen.data) return false;
+    int size = 0;
+    unsigned char* png = ExportImageToMemory(screen, ".png", &size);
+    UnloadImage(screen);
+    if (!png || size <= 0) {
+        if (png) MemFree(png);
+        return false;
+    }
+    bool ok = DevReportArtifactList_AddBinary(out, "screenshot.png",
+                                              png, (size_t)size, "image/png");
+    MemFree(png);
+    return ok;
+}
+
+static void App_DevReportInit(AppState* state) {
+    DevReportOptions options;
+    DevReportOptions_Init(&options);
+    DevReportOptions_SetOutputRoot(&options, "dev_reports");
+    DevReportOptions_SetAppName(&options, "RePaint");
+    DevReportOptions_SetAppVersion(&options, "1.0");
+    DevReportFileWriter_Init(&g_devReportWriter, &options);
+
+    DevReportUiPathProvider ui_path_provider = { state, DevReport_CaptureUiPath };
+    DevReportArtifactProvider state_provider = { state, DevReport_CaptureAppState };
+    DevReportWriter writer = { &g_devReportWriter, DevReportFileWriter_Write };
+    DevReportService_Init(&g_devReportService, &options,
+                          ui_path_provider, state_provider, writer);
+
+    DevReportArtifactProvider screenshot_provider = { state, DevReport_CaptureScreenshot };
+    DevReportService_AddArtifactProvider(&g_devReportService, screenshot_provider);
+
+    DevReportStyle style;
+    DevReportStyle_Init(&style);
+    style.button_x = 0.0f;
+    style.button_y = 0.0f;
+    style.button_size = 40.0f;
+    DevReportRaylibUi_Init(&g_devReportUi, &style);
+    g_devReportFont = LoadFontEx("resources/Cadman_Roman.otf", 56, 0, 0);
+    if (g_devReportFont.texture.id > 0)
+        SetTextureFilter(g_devReportFont.texture, TEXTURE_FILTER_BILINEAR);
+    DevReportRaylibUi_SetFont(&g_devReportUi,
+                              g_devReportFont.texture.id > 0 ? g_devReportFont : g_dialogFont,
+                              44, 36, 28);
+    g_devReportInitialized = true;
+}
 
 /* ── New canvas dialog state ───────────────────────────────────────────── */
 static bool g_newCanvasActive = false;
@@ -149,7 +321,6 @@ static int g_newPreset = 0;
 static int g_presetW[] = { 800, 1024, 1280, 1920, 2560, 3840 };
 static int g_presetH[] = { 600, 768,  720,  1080, 1440, 2160 };
 static const char* g_presets[] = { "800x600", "1024x768", "1280x720", "1920x1080", "2560x1440", "3840x2160" };
-static char g_currentFilePath[1024] = "";
 Font g_dialogFont = {0};
 
 void UpdateUI(AppState* state) {
@@ -341,8 +512,23 @@ void UpdateUI(AppState* state) {
 
 NetworkBroker networkBroker;
 
-bool App_IsDialogActive(void) {
+bool App_IsOtherDialogActive(void) {
     return Dialog_IsActive() || g_newCanvasActive;
+}
+
+bool App_IsDialogActive(void) {
+    return App_IsOtherDialogActive() ||
+           (g_devReportInitialized && DevReportService_IsOpen(&g_devReportService));
+}
+
+bool App_DevReportHandleInput(void) {
+    if (!g_devReportInitialized) {
+        g_devReportBlockImGui = false;
+        return false;
+    }
+    bool consumed = DevReportRaylibUi_HandleInput(&g_devReportUi, &g_devReportService);
+    g_devReportBlockImGui = consumed;
+    return consumed;
 }
 
 char g_fileWorkingDir[1024] = "";
@@ -726,6 +912,7 @@ void App_Init(AppState* state) {
     DialogSetFont(g_dialogFont, 26);
 
     g_currentFilePath[0] = '\0';
+    App_DevReportInit(state);
 
     UserContent_Init();
 
@@ -789,6 +976,7 @@ void App_Draw(AppState* state) {
 
     /* If dialog active, draw it modelly — skip viewport/imgui entirely */
     if (Dialog_IsActive()) {
+        g_devReportBlockImGui = false;
         Dialog_Draw();
         EndDrawing();
         return;
@@ -861,8 +1049,20 @@ void App_Draw(AppState* state) {
         }
     }
 
+    bool devReportBlockImGui = g_devReportBlockImGui ||
+        (g_devReportInitialized && DevReportService_IsOpen(&g_devReportService));
+    g_devReportBlockImGui = false;
+    ImGuiConfigFlags savedImGuiConfigFlags = ImGui::GetIO().ConfigFlags;
+    if (devReportBlockImGui) {
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouse;
+        ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
+    }
     rlImGuiBegin();
-    SyncImGuiInput();
+    if (devReportBlockImGui) {
+        ImGui::ClearActiveID();
+    } else {
+        SyncImGuiInput();
+    }
 
     rlSetBlendMode(RL_BLEND_ALPHA);
     if (g_panelsVisible)
@@ -974,6 +1174,7 @@ void App_Draw(AppState* state) {
     }
 
     rlImGuiEnd();
+    ImGui::GetIO().ConfigFlags = savedImGuiConfigFlags;
 
     // Splash overlay: fades out over ~15 frames
     if (g_splashAlpha > 0.001f) {
@@ -996,6 +1197,13 @@ void App_Draw(AppState* state) {
     }
 
     InfoText_Draw();
+
+    if (g_devReportInitialized) {
+        if (DevReportService_HasPendingSubmit(&g_devReportService)) {
+            DevReportService_CompletePendingSubmit(&g_devReportService);
+        }
+        DevReportRaylibUi_Draw(&g_devReportUi, &g_devReportService.session, GetTime());
+    }
 
     EndDrawing();
 
@@ -1049,6 +1257,7 @@ void App_Close(AppState* state) {
     // Cleanup all textures via TextureManager
     TM_Shutdown();
     if (g_dialogFont.texture.id > 0) UnloadFont(g_dialogFont);
+    if (g_devReportFont.texture.id > 0) UnloadFont(g_devReportFont);
     UIStyle::Shutdown();
     BrushBlend_Shutdown();
     Tablet_Shutdown();

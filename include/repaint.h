@@ -323,6 +323,8 @@ void App_Init(AppState* state);
 void App_Draw(AppState* state);
 void App_Close(AppState* state);
 bool App_IsDialogActive(void);
+bool App_IsOtherDialogActive(void);
+bool App_DevReportHandleInput(void);
 void UpdateUI(AppState* state);
 
 // Offscreen / automation switches (must be set before App_Init)
