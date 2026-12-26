@@ -18,6 +18,7 @@
 #define MODE_SATURATION 14
 #define MODE_LIN_DODGE  15
 #define MODE_LIN_LIGHT  16
+#define MODE_HUE        17
 
 // ── Chroma key erase coefficients ─────────────────────────────────────
 #define CHROMA_KEY_HUE_WIDTH      2.0   // higher = narrower hue range
@@ -46,19 +47,22 @@ vec3 rgbToOklab(vec3 c) {
     );
 }
 
-vec3 oklabToRgb(vec3 lab) {
+vec3 oklabToRgbLinear(vec3 lab) {
     float l_ = lab.x + 0.3963377774*lab.y + 0.2158037573*lab.z;
     float m_ = lab.x - 0.1055613458*lab.y - 0.0638541728*lab.z;
     float s_ = lab.x - 0.0894841775*lab.y - 1.2914855480*lab.z;
     float l = l_*l_*l_;
     float m = m_*m_*m_;
     float s = s_*s_*s_;
-    vec3 lin = vec3(
+    return vec3(
     +4.0767416621*l - 3.3077115913*m + 0.2309699292*s,
     -1.2684380046*l + 2.6097574011*m - 0.3413193965*s,
     -0.0041960863*l - 0.7034186147*m + 1.7076147010*s
     );
-    return sqrt(max(lin, 0.0));
+}
+
+vec3 oklabToRgb(vec3 lab) {
+    return sqrt(max(oklabToRgbLinear(lab), 0.0));
 }
 
 // ── HSL helpers ────────────────────────────────────────────────────
@@ -91,6 +95,20 @@ vec3 hsl2rgb(vec3 hsl) {
     float q = (l < 0.5) ? l*(1.0 + s) : l + s - l*s;
     float p = 2.0*l - q;
     return vec3(hue2rgb(p, q, h + 1.0/3.0), hue2rgb(p, q, h), hue2rgb(p, q, h - 1.0/3.0));
+}
+
+// Find the HSL lightness that gives the requested OKLab lightness for a
+// fixed hue and HSL saturation. HSL lightness is monotonic in OKLab L, so a
+// short binary search is enough. Every result stays inside the sRGB gamut.
+float hslLightnessForOklabL(float h, float s, float targetL) {
+    float lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 8; i++) {
+        float mid = (lo + hi) * 0.5;
+        float l = rgbToOklab(hsl2rgb(vec3(h, s, mid))).x;
+        if (l < targetL) lo = mid;
+        else hi = mid;
+    }
+    return (lo + hi) * 0.5;
 }
 
 // ── Blend mode dispatch ────────────────────────────────────────────
@@ -246,6 +264,27 @@ claude formulas
         vec3 col = hsl2rgb(vec3(srcHSL.x, srcHSL.y, dstHSL.z));
         outRGB = dst.rgb*(1.0 - srcA) + col*srcA;
         outA   = dst.a;
+    } else if (mode == MODE_HUE) {
+        // Hue only: keep destination HSL saturation and OKLab lightness
+        // (luminosity), replace hue with the brush hue. Hue is interpolated
+        // around the color wheel for partial coverage, so soft/overlapping
+        // stamps never mix RGB into a desaturated or darker color.
+        // Achromatic destinations (B&W gradients) and achromatic brush
+        // colors have no hue and leave the destination unchanged.
+        vec3 srcHSL = rgb2hsl(srcRGB);
+        vec3 dstHSL = rgb2hsl(dst.rgb);
+        if (srcHSL.y < 0.0001 || dstHSL.y < 0.0001) {
+            outRGB = dst.rgb;
+        } else {
+            float dH = srcHSL.x - dstHSL.x;
+            dH -= floor(dH + 0.5);                 // shortest hue delta
+            float h = dstHSL.x + dH * clamp(srcA, 0.0, 1.0);
+            h -= floor(h);
+            float targetL = rgbToOklab(dst.rgb).x;
+            float l = hslLightnessForOklabL(h, dstHSL.y, targetL);
+            outRGB = hsl2rgb(vec3(h, dstHSL.y, l));
+        }
+        outA = dst.a;
     } else if (mode == MODE_LUMINOSITY) {
         vec3 srcLab = rgbToOklab(srcRGB);
         vec3 dstLab = rgbToOklab(dst.rgb);

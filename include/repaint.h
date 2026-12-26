@@ -54,8 +54,8 @@ typedef enum {
     bmScreen=5, bmDodge=6, bmLighten=7, bmDarken=8,
     bmBurn=9, bmMult=10, bmOvr=11, bmColor=12,
     bmLuminosity=13, bmSaturation=14,
-    bmLinDodge=15, bmLinLight=16,
-    bmSTOP=17
+    bmLinDodge=15, bmLinLight=16, bmHue=17,
+    bmSTOP=18
 } bmBlends;
 
 typedef enum {
@@ -323,6 +323,8 @@ void App_Init(AppState* state);
 void App_Draw(AppState* state);
 void App_Close(AppState* state);
 bool App_IsDialogActive(void);
+bool App_IsOtherDialogActive(void);
+bool App_DevReportHandleInput(void);
 void UpdateUI(AppState* state);
 
 // Offscreen / automation switches (must be set before App_Init)

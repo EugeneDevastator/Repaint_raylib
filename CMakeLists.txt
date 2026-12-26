@@ -153,6 +153,8 @@ set(SOURCES
     src/headless.cpp
     # ── external ──────────────────────────────────────────────────────
     dialog/dialog.c
+    dev_report/dev_report.c
+    dev_report/dev_report_raylib.c
     raylib_utils/RaylibUtils.c
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -177,6 +179,16 @@ endif()
 if(BUILD_GUI)
 
 add_executable(repaint ${SOURCES})
+
+if(CMAKE_HOST_WIN32 AND WIN32)
+    # Force-close running instances so the linker can replace the executable.
+    add_custom_target(close_running_instances
+        COMMAND cmd /c "taskkill /F /IM repaint.exe >NUL 2>&1 & taskkill /F /IM tablet-calibrator.exe >NUL 2>&1 & exit 0"
+        COMMENT "Closing running RePaint instances"
+        VERBATIM
+    )
+    add_dependencies(repaint close_running_instances)
+endif()
 
 if(WIN32)
     if(PYTHON AND EXISTS ${PNG_SRC})
@@ -208,6 +220,7 @@ target_include_directories(repaint PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
     ${CMAKE_CURRENT_SOURCE_DIR}/src/http
     ${CMAKE_CURRENT_SOURCE_DIR}/dialog
+    ${CMAKE_CURRENT_SOURCE_DIR}/dev_report
     ${CMAKE_CURRENT_SOURCE_DIR}/raylib_utils
     ${CMAKE_CURRENT_SOURCE_DIR}/LocalPlayer
     ${imgui_SOURCE_DIR}
@@ -223,6 +236,10 @@ target_link_libraries(repaint PRIVATE raylib)
 # ── tablet-calibrator (standalone diagnostic tool) ───────────────────────────
 set(CALIB_SOURCES tablet-calibrator/main.cpp)
 add_executable(tablet-calibrator ${CALIB_SOURCES})
+
+if(TARGET close_running_instances)
+    add_dependencies(tablet-calibrator close_running_instances)
+endif()
 
 target_include_directories(tablet-calibrator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 

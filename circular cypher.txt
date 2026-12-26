@@ -1,0 +1,298 @@
+24 bytes
+1 - 0 leadings
+Sums (left + right):
+
+Code Block
+181, 134, 74, 76, 51, 55, 127, 134, 56, 127, 126, 47
+Notice: 127 appears twice, 134 appears twice, 83 appears twice — pattern repeating.
+
+Pick any one direction 
+to resolve 1 packet (1 -> 0)
+
+11010111
+01011110
+
+10100001
+01100101
+
+10011010
+00110000
+
+11001111
+00111101
+
+11000010
+00110001
+
+11001110
+00101001  // head 1 010100110    
+
+11010110
+01101001
+
+10010110    // head 1 end 1011011
+01110000
+
+10001111
+00101001     // head 2 010100110
+
+11010110
+01101001
+
+10010110    // head 2 end   1011011
+01101000
+
+10000111
+00101000
+--- simplify for line marks:
+10010111
+11010111
+10100001
+10011010
+11001111
+11000010
+11001110
+
+//head 1
+11010110
+10010110 
+
+// central
+10001111
+
+/head2
+11010110
+10010110
+--- cut bits     ----------------
+	 
+0010111
+1010111
+0100001
+0011010
+1001111
+1000010
+1001110
+
+// head 1
+1010110
+0010110 
+
+// central
+0001111
+
+// head2
+1010110
+0010110
+
+--- cut bits in 4    ----------------
+	 
+0010111 43
+1010111 52
+0100001 25
+0011010 34
+1001111 52
+1000010 25
+1001110 43
+
+4133464   
+3644314
+
+// head 1
+1010110
+0010110 
+
+// central
+0001111
+
+// head2
+1010110
+0010110
+
+
+--- uart flip
+
+11010111
+01011110
+
+8x3 = 24
+
+// data with strippeds - assuming we do the u-loops on the pattern.
+1 10101111011110 0
+1 01000011100101 0
+1 00110100110000 0
+1 10011110111101 0
+1 10000100110001 0
+1 10011100101001 0
+1 10101101101001 0
+1 00101101110000 0
+1 00011110101001 0
+1 10101101101001 0
+1 00101101101000 0
+1 00001110101000 0
+
+101011110111100100001
+110010100110100110000
+100111101111011000010
+011000110011100101001
+101011011010010010110
+111000000011110101001
+101011011010010010110
+110100000001110101000
+
+
+// row-remapped
+B_B_BBBB_BBBB__B____B
+BB__B_B__BB_B__BB____
+B__BBBB_BBBB_BB____B_
+_BB___BB__BBB__B_B__B
+B_B_BB_BB_B__B__B_BB_
+BBB_______BBBB_B_B__B
+B_B_BB_BB_B__B__B_BB_
+BB_B_______BBB_B_B___
+
+
+
+// recompacted   from 168 - 30 and 12 << most important!
+
+_B_B__BB_B_BB_BB_B__B__B_BB_BB
+B_______BBBB
+_B_B__BB_B_BB_BB_B__B__B_BB_BB
+_B_______BBB
+_B_B___B_B_B
+BBB_BBBB__B_
+___BBB__B_B_
+_BB_B__BB___
+_B__BBBB_BBB
+B_BB____B__B
+B___BB__BBB_ 
+
+// expressed in bits
+010100110101101101001001011011
+100000001111
+010100110101101101001001011011
+010000000111
+010100010101
+111011110010
+000111001010
+011010011000
+010011110111
+101100001001
+100011001110 
+
+353454244454
+// recompacted and and wrapped assuming - we found concrete block
+
+
+_B_B__BB_B_BB_BB_B__B__B_BB_BB
+_B_______BBB
+
+_B_B___B_B_B
+BBB_BBBB__B_
+___BBB__B_B_
+_BB_B__BB___
+_B__BBBB_BBB
+B_BB____B__B
+B___BB__BBB_ 
+			
+_B_B__BB_B_BB_BB_B__B__B_BB_BB
+B_______BBBB
+
+// crop assuming marker is one
+
+_B_______BBB_B_B
+___B_B_BBBB_BBBB
+__B____BBB__B_B_
+_BB_B__BB____B__
+BBBB_BBBB_BB____
+B__BB___BB__BBB_ 
+
+// crop for symmetry
+
+
+_BBBB_BBBB_
+_B____BBB__
+B_B__BB_B__
+BB____B_
+_BBBB_BBBB_
+BB____B__BB
+___BB__BBB_ 
+_B_B___B_B
+
+// centraled mirrored
+
+B_B_BB_BB_B__B__B_BB_
+BB_B_______BBB_B_B___
+B_B_BBBB_BBBB__B____B
+BBB_______BBBB_B_B__B 
+BB__B_B__BB_B__BB____
+B__BBBB_BBBB_BB____B_
+_BB___BB__BBB__B_B__B
+B_B_BB_BB_B__B__B_BB_
+
+B_B_BB_BB_B__B__B_BB_B_B_BB_BB_B__B__B_BB_
+BB_B_______BBB_B_B___BB_B_______BBB_B_B___
+B_B_BBBB_BBBB__B____BB_B_BBBB_BBBB__B____B
+BBB_______BBBB_B_B__BBBB_______BBBB_B_B__B 
+BB__B_B__BB_B__BB____BB__B_B__BB_B__BB____
+B__BBBB_BBBB_BB____B_B__BBBB_BBBB_BB____B_
+_BB___BB__BBB__B_B__B_BB___BB__BBB__B_B__B
+B_B_BB_BB_B__B__B_BB_B_B_BB_BB_B__B__B_BB_
+B_B_BB_BB_B__B__B_BB_B_B_BB_BB_B__B__B_BB_
+BB_B_______BBB_B_B___BB_B_______BBB_B_B___
+B_B_BBBB_BBBB__B____BB_B_BBBB_BBBB__B____B
+BBB_______BBBB_B_B__BBBB_______BBBB_B_B__B 
+BB__B_B__BB_B__BB____BB__B_B__BB_B__BB____
+B__BBBB_BBBB_BB____B_B__BBBB_BBBB_BB____B_
+_BB___BB__BBB__B_B__B_BB___BB__BBB__B_B__B
+B_B_BB_BB_B__B__B_BB_B_B_BB_BB_B__B__B_BB_
+
+
+
+
+
+// alternated:
+B_B_BBBB_BBBB__B____B
+B__BBBB_BBBB_BB____B_
+B_B_BB_BB_B__B__B_BB_
+B_B_BB_BB_B__B__B_BB_
+BB__B_B__BB_B__BB____
+_BB___BB__BBB__B_B__B
+BBB_______BBBB_B_B__B
+BB_B_______BBB_B_B___
+
+
+_B_BBBB_BBBB_B
+B____BBB__B_B_
+_BB_B__BB_____
+__BBBB_BBBB_BB
+____B__BB___BB
+__BBB__B_B__BB
+_B_BB_BB_B__BB
+_B_BB_BBB_____
+__BBBB_B_B__B_
+_B_BB_BB_B__BB
+_B_BB_BB_B____
+___BBB_B_B____
+
+
+		------ second arrange:
+1101011101011110
+1010000101100101
+1001101000110000
+1100111100111101
+1100001000110001
+1100111000101001
+1101011001101001
+1001011001110000
+1000111100101001
+1101011001101001
+1001011001101000
+1000011100101000
+
+
+BzzBzzBuuu0zzuzz
+uzuu0B00B0BB0BBz
+B00u0B0zB0Bu0uuz
+BzzuzuuzuzzuzB00 
+u0BB0uuzBzzuzuuz
+uzzuzuu0u0zB0uu0 

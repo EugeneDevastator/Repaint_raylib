@@ -3,6 +3,7 @@
 #include "layerstack.h"
 #include "viewport_manager.h"
 #include "render_utils.h"
+#include "InputQueue.h"
 #include "rlgl.h"
 #include "imgui.h"
 #include "external/glad.h"
@@ -11,29 +12,37 @@
 extern bool layersDirty;
 
 // ── Model ─────────────────────────────────────────────────────────────
-// 5-point perspective grid:
-//   1. Center (C) — maps to output texture center
-//   2. L/R (left/right midpoints, collinear with C) — map to output
-//      left/right side midpoints
-//   3. T/B (top/bottom midpoints, collinear with C) — map to output
-//      top/bottom side midpoints
+// Editing hierarchy:
+//   1. Corners — primary, freely draggable (arbitrary quad).
+//   2. Fractions — one per edge, projective parameters along the corner
+//      homography; tuned by sliding the midpoint handles along their edge
+//      (or by dragging their inner connection lines). Corner drags
+//      preserve them; handles reposition with the new perspective.
+//   3. Center — derived from the corners + fractions as the intersection
+//      of the lines joining opposite edge midpoint handles. Not draggable.
 //
-// Corners are computed from a DLT-solved homography that maps a local
-// unit frame (C=0,0, L=(-1,0), R=(1,0), T=(0,-1), B=(0,1)) to the
-// user's 5 screen points, then evaluated at (-1,-1),(1,-1),(1,1),(-1,1).
-//
-// Axis drags → recompute corners from the 5-point perspective model.
-// Corner drags → store raw position; next axis drag recomputes it.
+// Corners: 0=TL, 1=TR, 2=BR, 3=BL.
+// Edge fractions: left (TL->BL), right (TR->BR), top (TL->TR),
+//                 bottom (BL->BR). Midpoint handles are derived from them.
 
-static Vector2 g_center  = {0,0};
-static Vector2 g_left    = {0,0};
+static const float kWarpFracMin = 0.01f;
+static const float kWarpFracMax = 0.99f;
+
+static Vector2 g_center  = {0,0};   // derived
+static Vector2 g_left    = {0,0};   // derived from left edge fraction
 static Vector2 g_right   = {0,0};
 static Vector2 g_top     = {0,0};
 static Vector2 g_bottom  = {0,0};
 
 static Vector2 g_corners[4] = {{0,0},{0,0},{0,0},{0,0}};
+// Midpoint fractions as parameters on the corner homography's unit grid:
+// left/right run top->bottom (v), top/bottom run left->right (u).
+static float   g_fracLeft = 0.5f, g_fracRight = 0.5f;
+static float   g_fracTop  = 0.5f, g_fracBottom = 0.5f;
+static float   g_baseH[9] = {1,0,0, 0,1,0, 0,0,1}; // unit square -> canvas
+static bool    g_baseValid = false;
 
-// Drag state: 0=C,1=L,2=R,3=T,4=B,5=TL,6=TR,7=BR,8=BL
+// Drag state: 1=L,2=R,3=T,4=B,5=TL,6=TR,7=BR,8=BL (center is derived)
 static int    g_dragWhich = -1;
 static Vector2 g_dragOfs  = {0,0};
 static int    g_hoverWhich = -1;
@@ -46,8 +55,7 @@ static bool g_warpDirty = true;
 static bool g_needReset = true;
 
 static Shader g_warpShader = {0};
-static int locSrcTex=-1, locSrcSize=-1, locDstSize=-1;
-static int locRow0=-1, locRow1=-1, locRow2=-1;
+static int locSrcTex=-1, locSrcSize=-1, locGridP=-1;
 static Texture2D g_whiteTex = {0};
 
 // ── Solvers ───────────────────────────────────────────────────────────
@@ -75,17 +83,6 @@ static bool Solve8x8(float A[64], float b[8], float x[8]) {
         for (int j = i + 1; j < 8; j++) sum -= A[i * 8 + j] * x[j];
         x[i] = sum / A[i * 8 + i];
     }
-    return true;
-}
-
-static bool InvertMatrix3(const float H[9], float Hinv[9]) {
-    float a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7],i=H[8];
-    float det=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
-    if (fabsf(det)<1e-12f)return false;
-    float id=1.0f/det;
-    Hinv[0]=(e*i-f*h)*id; Hinv[1]=-(b*i-c*h)*id; Hinv[2]=(b*f-c*e)*id;
-    Hinv[3]=-(d*i-f*g)*id; Hinv[4]=(a*i-c*g)*id; Hinv[5]=-(a*f-c*d)*id;
-    Hinv[6]=(d*h-e*g)*id; Hinv[7]=-(a*h-b*g)*id; Hinv[8]=(a*e-b*d)*id;
     return true;
 }
 
@@ -128,54 +125,103 @@ static void ComputeDestCorners(const Vector2 src[4], Vector2 dst[4], float aspec
     dst[3]={cx-outW*0.5f, cy+outH*0.5f};
 }
 
-// ── Direction helpers ─────────────────────────────────────────────────
+// ── Derived edge handles and center ──────────────────────────────────
+//
+// Fractions are parameters on the corner homography's unit grid:
+//   u in [0,1] left->right, v in [0,1] top->bottom.
+// Edge handles: left = H(0,fL), right = H(1,fR), top = H(fT,0),
+// bottom = H(fB,1). So 0.5 is the projective midpoint of each edge and
+// the grid matches the corner homography exactly at the defaults.
 
-static Vector2 Dir(Vector2 from, Vector2 to) {
-    Vector2 d = Sub2(to, from);
-    float l = sqrtf(Dot2(d,d));
-    if(l<0.0001f)return (Vector2){1,0};
-    return Mul2(d, 1.0f/l);
+static Vector2 Lerp2(Vector2 a, Vector2 b, float t) {
+    return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
 }
 
-// ── Perspective corner computation from 5-point grid ─────────────────
-// Local unit frame:  C=(0,0)  L=(-1,0)  R=(1,0)  T=(0,-1)  B=(0,1)
-// A homography H maps local→screen. H is solved from the 5 correspondences
-// using DLT (h13=cx, h23=cy from C; h31,h32 averaged from L/R/T/B).
-// The 4 corners are H(-1,-1), H(1,-1), H(1,1), H(-1,1).
-// This guarantees C→texture center and midpoints→side midpoints.
-
-static void RecomputeCorners() {
-    float cx=g_center.x, cy=g_center.y;
-    float lx=g_left.x, ly=g_left.y, rx=g_right.x, ry=g_right.y;
-    float tx=g_top.x, ty=g_top.y, bx=g_bottom.x, by=g_bottom.y;
-
-    float h31=0, h32=0;
-    // h31 from L/R (x and y constraints, averaged)
-    float drx = rx - lx, dry = ry - ly;
-    if (fabsf(drx) > 0.0001f && fabsf(dry) > 0.0001f)
-        h31 = ((2*cx-rx-lx)/drx + (2*cy-ry-ly)/dry) * 0.5f;
-    // h32 from T/B
-    float dtbx = tx - bx, dtby = ty - by;
-    if (fabsf(dtbx) > 0.0001f && fabsf(dtby) > 0.0001f)
-        h32 = ((bx+tx-2*cx)/dtbx + (by+ty-2*cy)/dtby) * 0.5f;
-
-    float h11 = cx - lx + h31*lx;
-    float h12 = cx - tx + h32*tx;
-    float h13 = cx;
-    float h21 = cy - ly + h31*ly;
-    float h22 = cy - ty + h32*ty;
-    float h23 = cy;
-
-    auto app = [&](float u, float v)->Vector2{
-        float w = h31*u + h32*v + 1;
-        if(fabsf(w)<0.0001f)return g_center;
-        return {(h11*u+h12*v+h13)/w, (h21*u+h22*v+h23)/w};
+static Vector2 ApplyHomographyPoint(const float H[9], float u, float v) {
+    float w = H[6]*u + H[7]*v + H[8];
+    if (fabsf(w) < 1e-7f) return Vector2{0,0};
+    return Vector2{
+        (H[0]*u + H[1]*v + H[2]) / w,
+        (H[3]*u + H[4]*v + H[5]) / w
     };
+}
 
-    g_corners[0] = app(-1,-1); // TL
-    g_corners[1] = app( 1,-1); // TR
-    g_corners[2] = app( 1, 1); // BR
-    g_corners[3] = app(-1, 1); // BL
+// edgeId: 1=left, 2=right, 3=top, 4=bottom
+static Vector2 EdgePoint(const float H[9], int edgeId, float t) {
+    switch (edgeId) {
+        case 1: return ApplyHomographyPoint(H, 0.0f, t);
+        case 2: return ApplyHomographyPoint(H, 1.0f, t);
+        case 3: return ApplyHomographyPoint(H, t, 0.0f);
+        default:return ApplyHomographyPoint(H, t, 1.0f);
+    }
+}
+
+// Convert a dragged point into the edge's projective parameter t.
+static float ParamForEdgeTarget(const float H[9], int edgeId, Vector2 target,
+                                float tmin, float tmax) {
+    if (!g_baseValid) {
+        Vector2 a, b;
+        switch (edgeId) {
+            case 1: a=g_corners[0]; b=g_corners[3]; break;
+            case 2: a=g_corners[1]; b=g_corners[2]; break;
+            case 3: a=g_corners[0]; b=g_corners[1]; break;
+            default:a=g_corners[3]; b=g_corners[2]; break;
+        }
+        Vector2 ab = Sub2(b, a);
+        float len2 = Dot2(ab, ab);
+        if (len2 < 1e-6f) return 0.5f;
+        float t = Dot2(Sub2(target, a), ab) / len2;
+        return fminf(fmaxf(t, tmin), tmax);
+    }
+    Vector2 p0 = EdgePoint(H, edgeId, 0.0f), p1 = EdgePoint(H, edgeId, 1.0f);
+    Vector2 d = Sub2(p1, p0);
+    float len2 = Dot2(d, d);
+    if (len2 < 1e-6f) return 0.5f;
+    float sTarget = Dot2(Sub2(target, p0), d) / len2;
+    float lo = tmin, hi = tmax;
+    for (int i = 0; i < 24; i++) {
+        float mid = (lo + hi) * 0.5f;
+        Vector2 p = EdgePoint(H, edgeId, mid);
+        float s = Dot2(Sub2(p, p0), d) / len2;
+        if (s < sTarget) lo = mid; else hi = mid;
+    }
+    return (lo + hi) * 0.5f;
+}
+
+static Vector2 IntersectLines(Vector2 a1, Vector2 a2, Vector2 b1, Vector2 b2, bool* ok) {
+    Vector2 da = Sub2(a2, a1), db = Sub2(b2, b1);
+    float det = da.x * db.y - da.y * db.x;
+    if (fabsf(det) < 1e-6f) { if (ok) *ok = false; return a1; }
+    float t = ((b1.x - a1.x) * db.y - (b1.y - a1.y) * db.x) / det;
+    if (ok) *ok = true;
+    return Add2(a1, Mul2(da, t));
+}
+
+// Rebuild edge midpoint handles from corners + fractions and derive the
+// center as the intersection of the lines joining opposite handles.
+static void RecomputeDerivedPoints(void) {
+    Vector2 unit[4] = {{0,0},{1,0},{1,1},{0,1}};
+    g_baseValid = SolveHomography(unit, g_corners, g_baseH);
+
+    if (g_baseValid) {
+        g_left   = EdgePoint(g_baseH, 1, g_fracLeft);
+        g_right  = EdgePoint(g_baseH, 2, g_fracRight);
+        g_top    = EdgePoint(g_baseH, 3, g_fracTop);
+        g_bottom = EdgePoint(g_baseH, 4, g_fracBottom);
+    } else {
+        g_left   = Lerp2(g_corners[0], g_corners[3], g_fracLeft);
+        g_right  = Lerp2(g_corners[1], g_corners[2], g_fracRight);
+        g_top    = Lerp2(g_corners[0], g_corners[1], g_fracTop);
+        g_bottom = Lerp2(g_corners[3], g_corners[2], g_fracBottom);
+    }
+
+    bool ok = false;
+    g_center = IntersectLines(g_left, g_right, g_top, g_bottom, &ok);
+    if (!ok) {
+        // Degenerate quad: fall back to the corner average.
+        g_center = Mul2(Add2(Add2(g_corners[0], g_corners[1]),
+                             Add2(g_corners[2], g_corners[3])), 0.25f);
+    }
     g_warpDirty = true;
 }
 
@@ -185,24 +231,13 @@ static void ResetModel() {
     int cw = LayerStack_RenderW(), ch = LayerStack_RenderH();
     if(cw<1||ch<1){cw=512;ch=512;}
     float mx=cw*0.2f,my=ch*0.2f;
-    g_center = {cw*0.5f, ch*0.5f};
-    g_left   = {mx,      ch*0.5f};
-    g_right  = {cw-mx,   ch*0.5f};
-    g_top    = {cw*0.5f, my};
-    g_bottom = {cw*0.5f, ch-my};
     g_corners[0]={mx,my};                    // TL
     g_corners[1]={(float)cw-mx,my};          // TR
     g_corners[2]={(float)cw-mx,(float)ch-my};// BR
     g_corners[3]={mx,(float)ch-my};          // BL
-    RecomputeCorners();
+    g_fracLeft = g_fracRight = g_fracTop = g_fracBottom = 0.5f;
+    RecomputeDerivedPoints();
     g_warpValid=true; g_warpDirty=true;
-}
-
-// ── Project a point onto axis direction, return scalar ───────────────
-
-static float GetScalar(Vector2 pt, Vector2 center, Vector2 axisPt) {
-    Vector2 d = Dir(center, axisPt);
-    return Dot2(Sub2(pt,center), d);
 }
 
 // ── Warp render ───────────────────────────────────────────────────────
@@ -213,11 +248,47 @@ static void EnsureShader() {
     g_warpShader=LoadShaderWithIncludes(0,fs);
     locSrcTex=GetShaderLocation(g_warpShader,"srcTex");
     locSrcSize=GetShaderLocation(g_warpShader,"srcSize");
-    locDstSize=GetShaderLocation(g_warpShader,"dstSize");
-    locRow0=GetShaderLocation(g_warpShader,"invH_row0");
-    locRow1=GetShaderLocation(g_warpShader,"invH_row1");
-    locRow2=GetShaderLocation(g_warpShader,"invH_row2");
+    locGridP=GetShaderLocation(g_warpShader,"gridP");
+    if(locGridP<0)locGridP=GetShaderLocation(g_warpShader,"gridP[0]");
     if(locSrcTex>=0){int u=1;SetShaderValue(g_warpShader,locSrcTex,&u,SHADER_UNIFORM_INT);}
+}
+
+// Build the 3x3 homogeneous grid used by warp.fs:
+//   rows = v (0 top, 0.5 middle, 1 bottom), cols = u (0 left, 0.5 middle, 1 right)
+// Node points are corners + derived edge midpoint handles + derived center.
+// Weights are the projective denominator of the corner homography at those
+// nodes; with a projectively consistent grid this reproduces the homography
+// exactly, while moving handles deforms the correction smoothly.
+static void BuildGridUniform(float out[27]) {
+    Vector2 node[3][3] = {
+        { g_corners[0], g_top,       g_corners[1] }, // top: TL, T, TR
+        { g_left,       g_center,    g_right      }, // mid: L,  C, R
+        { g_corners[3], g_bottom,    g_corners[2] }, // bot: BL, B, BR
+    };
+    Vector2 unit[4] = { {0,0}, {1,0}, {1,1}, {0,1} };
+    float Hn[9] = {0};
+    bool haveH = SolveHomography(unit, g_corners, Hn);
+    bool weightsOk = haveH;
+    float lam[3][3];
+    for (int j = 0; j < 3 && weightsOk; j++) {
+        for (int i = 0; i < 3; i++) {
+            float w = Hn[6] * (i * 0.5f) + Hn[7] * (j * 0.5f) + Hn[8];
+            lam[j][i] = w;
+            if (!(w > 0.0001f)) { weightsOk = false; break; }
+        }
+    }
+    if (!weightsOk) {
+        for (int j = 0; j < 3; j++)
+            for (int i = 0; i < 3; i++) lam[j][i] = 1.0f;
+    }
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) {
+            int k = (j * 3 + i) * 3;
+            out[k + 0] = lam[j][i] * node[j][i].x;
+            out[k + 1] = lam[j][i] * node[j][i].y;
+            out[k + 2] = lam[j][i];
+        }
+    }
 }
 
 // ── Common warp render helper ─────────────────────────────────────────
@@ -238,9 +309,8 @@ static RenderTexture2D RenderWarpRT() {
     int dW=(int)(dstBW+0.5f),dH=(int)(dstBH+0.5f);
     if(dW<2)dW=2;if(dH<2)dH=2;
 
-    Vector2 lDst[4]; for(int i=0;i<4;i++){lDst[i].x=dst[i].x-dstBX;lDst[i].y=dst[i].y-dstBY;}
-    float H[9]; if(!SolveHomography(g_corners,lDst,H))return empty;
-    float invH[9]; if(!InvertMatrix3(H,invH))return empty;
+    float gridData[27];
+    BuildGridUniform(gridData);
 
     EnsureShader();
     if(g_whiteTex.id==0){Image w=GenImageColor(2,2,WHITE);g_whiteTex=LoadTextureFromImage(w);UnloadImage(w);}
@@ -253,12 +323,9 @@ static RenderTexture2D RenderWarpRT() {
     ClearBackground((Color){0,0,0,0});
     rlActiveTextureSlot(1);rlEnableTexture(comp->texture.id);rlActiveTextureSlot(0);
     BeginShaderMode(g_warpShader);
-    float sS[2]={(float)cw,(float)ch},dS[2]={(float)dW,(float)dH};
+    float sS[2]={(float)cw,(float)ch};
     if(locSrcSize>=0)SetShaderValue(g_warpShader,locSrcSize,sS,SHADER_UNIFORM_VEC2);
-    if(locDstSize>=0)SetShaderValue(g_warpShader,locDstSize,dS,SHADER_UNIFORM_VEC2);
-    if(locRow0>=0)SetShaderValue(g_warpShader,locRow0,&invH[0],SHADER_UNIFORM_VEC3);
-    if(locRow1>=0)SetShaderValue(g_warpShader,locRow1,&invH[3],SHADER_UNIFORM_VEC3);
-    if(locRow2>=0)SetShaderValue(g_warpShader,locRow2,&invH[6],SHADER_UNIFORM_VEC3);
+    if(locGridP>=0)SetShaderValueV(g_warpShader,locGridP,gridData,SHADER_UNIFORM_VEC3,9);
     DrawTexturePro(g_whiteTex,(Rectangle){0,0,2,2},(Rectangle){0,0,(float)dW,(float)dH},{0,0},0,WHITE);
     EndShaderMode();
     rlActiveTextureSlot(1);rlDisableTexture();rlActiveTextureSlot(0);
@@ -329,57 +396,86 @@ static void AcceptWarp(AppState* state) {
 
 // ── Hit test ──────────────────────────────────────────────────────────
 
+static float DistSqPointSegment(Vector2 p, Vector2 a, Vector2 b) {
+    Vector2 ab = Sub2(b, a), ap = Sub2(p, a);
+    float len2 = Dot2(ab, ab);
+    if (len2 < 1e-6f) { Vector2 d = Sub2(p, a); return Dot2(d, d); }
+    float t = fminf(fmaxf(Dot2(ap, ab) / len2, 0.0f), 1.0f);
+    Vector2 d = Sub2(p, Add2(a, Mul2(ab, t)));
+    return Dot2(d, d);
+}
+
 static int HitTest(Vector2 mp, const Camera2D* cam) {
-    Vector2 sp[5]={g_center,g_left,g_right,g_top,g_bottom};
-    for(int i=0;i<5;i++){
-        Vector2 s=GetWorldToScreen2D(sp[i],*cam);
-        float dx=mp.x-s.x,dy=mp.y-s.y;
-        if(sqrtf(dx*dx+dy*dy)<18)return i;
+    // 1) Nearest handle wins; corners come first so they win exact ties.
+    // Center is derived and intentionally not hittable.
+    struct { Vector2 p; int id; } h[8] = {
+        {g_corners[0],5},{g_corners[1],6},{g_corners[2],7},{g_corners[3],8},
+        {g_left,1},{g_right,2},{g_top,3},{g_bottom,4},
+    };
+    float bestD2 = 18.0f * 18.0f;
+    int best = -1;
+    for (int i = 0; i < 8; i++) {
+        Vector2 s = GetWorldToScreen2D(h[i].p, *cam);
+        float dx = mp.x - s.x, dy = mp.y - s.y;
+        float d2 = dx*dx + dy*dy;
+        if (d2 < bestD2) { bestD2 = d2; best = h[i].id; }
     }
-    for(int i=0;i<4;i++){
-        Vector2 s=GetWorldToScreen2D(g_corners[i],*cam);
-        float dx=mp.x-s.x,dy=mp.y-s.y;
-        if(sqrtf(dx*dx+dy*dy)<18)return 5+i;
+    if (best >= 0) return best;
+
+    // 2) Inner connection lines (center -> midpoint handles): clicking near
+    // one picks the midpoint at its end, so dragging the line slides it.
+    Vector2 cS = GetWorldToScreen2D(g_center, *cam);
+    Vector2 dcs = Sub2(mp, cS);
+    if (Dot2(dcs, dcs) < 10.0f * 10.0f) return -1; // keep center inert
+    struct { Vector2 p; int id; } ln[4] = {
+        {g_left,1},{g_right,2},{g_top,3},{g_bottom,4},
+    };
+    float bestLine2 = 12.0f * 12.0f;
+    int bestLine = -1;
+    for (int i = 0; i < 4; i++) {
+        Vector2 eS = GetWorldToScreen2D(ln[i].p, *cam);
+        float d2 = DistSqPointSegment(mp, cS, eS);
+        if (d2 < bestLine2) { bestLine2 = d2; bestLine = ln[i].id; }
     }
-    return -1;
-}
-
-// ── Recalc collinear ─────────────────────────────────────────────────
-
-static void RecalcRight() {
-    Vector2 dir = Dir(g_center, g_left);
-    g_right = Add2(g_center, Mul2(dir, GetScalar(g_right, g_center, g_left)));
-}
-static void RecalcLeft() {
-    Vector2 dir = Dir(g_center, g_right);
-    g_left = Add2(g_center, Mul2(dir, GetScalar(g_left, g_center, g_right)));
-}
-static void RecalcBottom() {
-    Vector2 dir = Dir(g_center, g_top);
-    g_bottom = Add2(g_center, Mul2(dir, GetScalar(g_bottom, g_center, g_top)));
-}
-static void RecalcTop() {
-    Vector2 dir = Dir(g_center, g_bottom);
-    g_top = Add2(g_center, Mul2(dir, GetScalar(g_top, g_center, g_bottom)));
+    return bestLine;
 }
 
 // ── Module ────────────────────────────────────────────────────────────
 
+static void CancelActiveStroke() {
+    if (viewport.wasMouseDown) {
+        InputEntry ee; memset(&ee, 0, sizeof(ee));
+        ee.type = InputEntry::End;
+        g_inputQueue.AddEntry(ee);
+        viewport.wasMouseDown = false;
+    }
+}
+
 bool WarpHudModule::HandleInput(InputState& input, const DrawRect& rect) {
     if(!ImGui::IsAnyItemActive()&&input.KeyPressed(KEY_FIVE)){
         if(g_activeHud==HUD_WARP)HudSetActive(state,HUD_NONE);
-        else{g_needReset=true;HudSetActive(state,HUD_WARP);DisplayInfoText("Perspective Rectification");}
+        else{
+            CancelActiveStroke();
+            g_needReset=true;HudSetActive(state,HUD_WARP);DisplayInfoText("Perspective Rectification");
+        }
         return true;
     }
     if(g_activeHud!=HUD_WARP)return false;
     if(g_needReset){ResetModel();g_needReset=false;}
 
-    if(input.KeyPressed(KEY_R)){ResetModel();return false;}
-    if(input.KeyPressed(KEY_ENTER)){AcceptWarp(state);return false;}
-    if(input.KeyPressed(KEY_ESCAPE)){HudSetActive(state,HUD_NONE);return false;}
-    if(ImGui::IsAnyItemHovered()){input.mouseCaptured=true;return false;}
-    if(IsKeyDown(KEY_SPACE)||GetMouseWheelMove()!=0)return false;
-    if(!rect.Contains(input.MousePos()))return false;
+    if(input.KeyPressed(KEY_R)){ResetModel();return true;}
+    if(input.KeyPressed(KEY_ENTER)){AcceptWarp(state);return true;}
+    if(input.KeyPressed(KEY_ESCAPE)){HudSetActive(state,HUD_NONE);return true;}
+    if(ImGui::GetIO().WantCaptureMouse||ImGui::IsAnyItemHovered()){
+        input.mouseCaptured=true;g_hoverWhich=-1;return true;
+    }
+    // Pan/zoom pass through; viewport painting is suppressed while HUD_WARP is active.
+    if(IsKeyDown(KEY_SPACE)||GetMouseWheelMove()!=0){
+        return false;
+    }
+    if(!rect.Contains(input.MousePos())){
+        g_hoverWhich=-1;input.mouseCaptured=true;return true;
+    }
 
     Vector2 mp=input.MousePos(),cv=GetScreenToWorld2D(mp,state->camera);
     bool isDown=IsMouseButtonDown(MOUSE_BUTTON_LEFT);
@@ -389,47 +485,42 @@ bool WarpHudModule::HandleInput(InputState& input, const DrawRect& rect) {
     if(isDown&&g_dragWhich<0&&g_hoverWhich>=0){
         g_dragWhich=g_hoverWhich;
         Vector2*pt=nullptr;
-        if(g_dragWhich==0)pt=&g_center;
-        else if(g_dragWhich==1)pt=&g_left;
+        if(g_dragWhich==1)pt=&g_left;
         else if(g_dragWhich==2)pt=&g_right;
         else if(g_dragWhich==3)pt=&g_top;
         else if(g_dragWhich==4)pt=&g_bottom;
         else pt=&g_corners[g_dragWhich-5];
         g_dragOfs={pt->x-cv.x,pt->y-cv.y};
-        input.mouseCaptured=true;return false;
+        input.mouseCaptured=true;return true;
     }
 
     // --- drag move ---
     if(isDown&&g_dragWhich>=0){
         Vector2 np={cv.x+g_dragOfs.x,cv.y+g_dragOfs.y};
         switch(g_dragWhich){
-            case 0:{ // center — axes translate with C, corners recompute
-                Vector2 d=Sub2(np,g_center);
-                g_center=np; g_left=Add2(g_left,d); g_right=Add2(g_right,d);
-                g_top=Add2(g_top,d); g_bottom=Add2(g_bottom,d);
-                RecomputeCorners(); break;
-            }
-            case 1:{ // left — rotate axis, recompute corners
-                g_left=np; RecalcRight(); RecomputeCorners(); break;
-            }
-            case 2:{ // right
-                g_right=np; RecalcLeft(); RecomputeCorners(); break;
-            }
-            case 3:{ // top
-                g_top=np; RecalcBottom(); RecomputeCorners(); break;
-            }
-            case 4:{ // bottom
-                g_bottom=np; RecalcTop(); RecomputeCorners(); break;
-            }
-            case 5: g_corners[0]=np; g_warpDirty=true; break; // TL
-            case 6: g_corners[1]=np; g_warpDirty=true; break; // TR
-            case 7: g_corners[2]=np; g_warpDirty=true; break; // BR
-            case 8: g_corners[3]=np; g_warpDirty=true; break; // BL
+            case 1: // left edge handle — slide parameter only
+                g_fracLeft = ParamForEdgeTarget(g_baseH, 1, np, kWarpFracMin, kWarpFracMax);
+                RecomputeDerivedPoints(); break;
+            case 2: // right edge handle
+                g_fracRight = ParamForEdgeTarget(g_baseH, 2, np, kWarpFracMin, kWarpFracMax);
+                RecomputeDerivedPoints(); break;
+            case 3: // top edge handle
+                g_fracTop = ParamForEdgeTarget(g_baseH, 3, np, kWarpFracMin, kWarpFracMax);
+                RecomputeDerivedPoints(); break;
+            case 4: // bottom edge handle
+                g_fracBottom = ParamForEdgeTarget(g_baseH, 4, np, kWarpFracMin, kWarpFracMax);
+                RecomputeDerivedPoints(); break;
+            case 5: g_corners[0]=np; RecomputeDerivedPoints(); break; // TL
+            case 6: g_corners[1]=np; RecomputeDerivedPoints(); break; // TR
+            case 7: g_corners[2]=np; RecomputeDerivedPoints(); break; // BR
+            case 8: g_corners[3]=np; RecomputeDerivedPoints(); break; // BL
         }
-        input.mouseCaptured=true;return false;
+        input.mouseCaptured=true;return true;
     }
 
-    g_dragWhich=-1; return false;
+    g_dragWhich=-1;
+    input.mouseCaptured=true;
+    return true;
 }
 
 void WarpHudModule::DrawGL(const DrawRect& rect) {
@@ -443,28 +534,36 @@ void WarpHudModule::DrawGL(const DrawRect& rect) {
     Vector2 tS=GetWorldToScreen2D(g_top,state->camera);
     Vector2 bS=GetWorldToScreen2D(g_bottom,state->camera);
 
-    // Axis guide lines
-    DrawLineEx(cS,lS,1.5f/state->camera.zoom,(Color){200,200,255,80});
-    DrawLineEx(cS,rS,1.5f/state->camera.zoom,(Color){200,200,255,80});
-    DrawLineEx(cS,tS,1.5f/state->camera.zoom,(Color){255,200,200,80});
-    DrawLineEx(cS,bS,1.5f/state->camera.zoom,(Color){255,200,200,80});
-
-    // Quad edges
+    // Quad rectangle + inner connections — XOR lines, same as transform mode.
+    rlDrawRenderBatchActive();
+    glEnable(GL_COLOR_LOGIC_OP);
+    glLogicOp(GL_XOR);
+    DrawLineV(cS,lS,WHITE);
+    DrawLineV(cS,rS,WHITE);
+    DrawLineV(cS,tS,WHITE);
+    DrawLineV(cS,bS,WHITE);
     for(int i=0;i<4;i++){
         Vector2 a=GetWorldToScreen2D(g_corners[i],state->camera);
         Vector2 b=GetWorldToScreen2D(g_corners[(i+1)%4],state->camera);
-        DrawLineEx(a,b,2.0f/state->camera.zoom,WHITE);
+        DrawLineV(a,b,WHITE);
     }
+    rlDrawRenderBatchActive();
+    glDisable(GL_COLOR_LOGIC_OP);
 
-    // Axis endpoint handles
+    // Edge midpoint handles (derived; dragging slides along the edge)
     struct{Vector2 p;int id;Color c;}ax[]={
-        {g_center,0,(Color){255,255,100,255}},
         {g_left,1,(Color){100,200,255,255}},
         {g_right,2,(Color){100,200,255,255}},
         {g_top,3,(Color){255,150,100,255}},
         {g_bottom,4,(Color){255,150,100,255}},
     };
-    for(int i=0;i<5;i++){
+    // Derived center marker — informational only, not draggable.
+    {
+        float r=fmaxf(5.0f/state->camera.zoom,4.0f);
+        DrawRing(cS, r*0.55f, r, 0.0f, 360.0f, 20, (Color){255,255,100,255});
+        DrawCircleLinesV(cS, r, BLACK);
+    }
+    for(int i=0;i<4;i++){
         Vector2 sp=GetWorldToScreen2D(ax[i].p,state->camera);
         float r=fmaxf(5.0f/state->camera.zoom,4.0f);
         Color c=(g_dragWhich==ax[i].id)?YELLOW:(g_hoverWhich==ax[i].id)?LIME:ax[i].c;
@@ -486,7 +585,7 @@ void WarpHudModule::DrawGUI(const DrawRect& rect) {
     ImGui::SetNextWindowPos(ImVec2(rect.x+rect.w-270,rect.y+10),ImGuiCond_Once);
     ImGui::SetNextWindowSize(ImVec2(250,0),ImGuiCond_Once);
     ImGui::Begin("Perspective Warp",NULL,ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::TextWrapped("Drag corners to match the warped region.");
+    ImGui::TextWrapped("Set the 4 corners; drag edge handles or inner lines to tune fractions.");
     ImGui::Separator();
     ImGui::Text("Output proportions"); ImGui::SameLine();
     DrawSingleSlider("##ar",&g_aspectRatio,0.25f,4.0f,"W:H %.2f");
