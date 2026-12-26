@@ -130,8 +130,8 @@ void Viewport_HandleInput(Viewport* vp, AppState* state) {
     // Feed current mouse position to InputModulator (direction/velocity tracking)
     InputModulator_Update(canvasPos.x, canvasPos.y, GetTime());
 
-    // Suppress normal painting while in layer transform mode, crop framing mode, or space-panning
-    if (g_activeHud == HUD_LAYER_XFORM || state->framingMode == FRAME_CROP || spaceHeld) return;
+    // Suppress normal painting while in allowlisted tool/HUD modes, crop framing, or space-panning
+    if (g_activeHud == HUD_LAYER_XFORM || g_activeHud == HUD_WARP || state->framingMode == FRAME_CROP || spaceHeld) return;
 
     bool leftDown = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
     int active = state->activeLayer;
